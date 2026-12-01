@@ -1020,7 +1020,8 @@ export class VerdifaxClient {
    *  `blocked` stops Verdifax deleting one of the account's records;
    *  `verdifax-stop`, which while `blocked` stops Verdifax placing its own
    *  stop; or `owner-reads`, which while `allowed` lets the owner key read
-   *  the record, receipts and reports of every run of the account, and is `blocked` until
+   *  the record, receipts and reports of every run of the account and the
+   *  attestation receipts of every key of the account, and is `blocked` until
    *  the owner allows it. `value` is `allowed` or `blocked`.
    *
    *  The owner key's request key signs the change, such as
