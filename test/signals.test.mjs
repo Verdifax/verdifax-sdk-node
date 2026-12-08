@@ -141,15 +141,16 @@ test("signalEventHash is bound to every field", () => {
 
 test("signalEventHash refuses a field it cannot hash unambiguously", () => {
   const fields = { account: "account-7", sequence: 1, previousSignalHash: ZEROS };
+  const d = "d".repeat(64);
   for (const [kind, entry, f, message] of [
-    [5, "d", fields, /kind/],
+    [5, d, fields, /kind/],
     ["run.refused", undefined, fields, /entryHash/],
-    ["run.refused", "d", { ...fields, account: "a\0b" }, /account/],
-    ["run.refused", "d", { ...fields, previousSignalHash: undefined }, /previousSignalHash/],
-    ["run.refused", "d", { ...fields, sequence: 1.5 }, /sequence/],
-    ["run.refused", "d", { ...fields, sequence: -1 }, /sequence/],
-    ["run.refused", "d", { ...fields, sequence: "12" }, /sequence/],
-    ["run.refused", "d", undefined, /account/],
+    ["run.refused", d, { ...fields, account: "a\0b" }, /account/],
+    ["run.refused", d, { ...fields, previousSignalHash: undefined }, /previousSignalHash/],
+    ["run.refused", d, { ...fields, sequence: 1.5 }, /sequence/],
+    ["run.refused", d, { ...fields, sequence: -1 }, /sequence/],
+    ["run.refused", d, { ...fields, sequence: "12" }, /sequence/],
+    ["run.refused", d, undefined, /account/],
   ]) {
     assert.throws(() => signalEventHash(kind, entry, f), (err) => err instanceof VerdifaxError && message.test(err.message));
   }
@@ -323,7 +324,7 @@ test("getSignals sends after and wait, and limit when given, with the feed key",
 
 test("getSignals with asOwner reads GET /account/signals", async () => {
   const { seen, result } = await withServer(
-    () => ({ json: { next_after: 9, newest: 9 } }),
+    () => ({ json: { events: [], next_after: 9, newest: 9 } }),
     async (c) => [await c.getSignals({ after: 9, asOwner: true }), await c.getSignals({ asOwner: false })],
     { apiKey: "owner" },
   );

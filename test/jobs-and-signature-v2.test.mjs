@@ -83,8 +83,12 @@ function sealing(hashes) {
   return (_req, _body, index) => ({ json: { ok: true, run_id: index + 1, record_hash: hashes[index] } });
 }
 
+// A PEPG deny carries its sealed receipt beside the hash, as the server sends it.
 function refused(recordHash, error = "policy denied") {
-  return { status: 422, json: { ok: false, run_id: 9, error, error_stage: "PEPG", record_hash: recordHash } };
+  return {
+    status: 422,
+    json: { ok: false, run_id: 9, error, error_stage: "PEPG", record_hash: recordHash, deny_receipt: { envelope_id: "env-1", hash: recordHash } },
+  };
 }
 
 // ── The vector, byte for byte ───────────────────────────────────
@@ -241,13 +245,15 @@ test("a batch with signed rows: each row has the signed shape and gets its text 
   assert.deepEqual(result.results.map((r) => r.record_hash), [H1, H2]);
 });
 
-test("a signed row without a numbered result still returns the signed text by position", async () => {
-  const { seen, result } = await withServer(
-    () => ({ json: { ok: true, results: [{ index: 0, ok: true }, { index: 0, ok: false, error: "shape" }] } }),
-    (c) => c.executeBatch([ROW, ROW]),
-    { signingKey: SEED },
+test("a signed batch answer whose results are not numbered by row is refused, not paired by position (E-batch-11)", async () => {
+  await assert.rejects(
+    withServer(
+      () => ({ json: { ok: true, results: [{ index: 0, ok: true }, { index: 0, ok: false, error: "shape" }] } }),
+      (c) => c.executeBatch([ROW, ROW]),
+      { signingKey: SEED },
+    ),
+    /result 1 out of order/,
   );
-  assert.equal(result.results[1].signed_request, seen[0].body.runs[1].signed_request);
 });
 
 test("an unsigned call sends plain JSON and its result has no signed_request", async () => {

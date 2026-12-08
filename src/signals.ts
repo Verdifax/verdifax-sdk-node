@@ -14,7 +14,7 @@
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
-import { SignalFeedError, VerdifaxError } from "./errors.js";
+import { SignalFeedError, ValidationError, VerdifaxError } from "./errors.js";
 import { parseSealed } from "./sealed.js";
 import type {
   CreateWebhookOptions,
@@ -132,7 +132,7 @@ export function followStart(options: FollowSignalsOptions | undefined): FollowSt
   requireAfter(after, method);
   requireWait(wait, method);
   if (onHead !== undefined && typeof onHead !== "function") {
-    throw new VerdifaxError(`verdifax: ${method} onHead must be a function`);
+    throw new ValidationError(`verdifax: ${method} onHead must be a function`);
   }
   // An empty afterEventHash is the same as none, as in the Go SDK.
   const savedHash = options?.afterEventHash;
@@ -254,7 +254,7 @@ function pageEvents(
   afterHash: string | undefined,
 ): SignalEvent[] {
   const where = { afterEventHash: afterHash };
-  const events = page?.events ?? [];
+  const events = page?.events;
   if (!Array.isArray(events)) {
     throw new SignalFeedError(after, "the server's page has no events list", where);
   }
@@ -290,12 +290,12 @@ export function feedKeyBody(
     name.trim() === "" ||
     Buffer.byteLength(name.trim(), "utf8") > MAX_FEED_KEY_NAME_BYTES
   ) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: createFeedKey needs a name of at most 200 bytes",
     );
   }
   if (expiresAt !== undefined && typeof expiresAt !== "string") {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: createFeedKey expiresAt must be an RFC 3339 time or a YYYY-MM-DD date, as a string",
     );
   }
@@ -326,21 +326,21 @@ export function webhookBody(
   options: CreateWebhookOptions | undefined,
 ): { url: string; types?: SignalKind[] } {
   if (typeof url !== "string" || !url.startsWith("https://") || url.length <= 8) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: createWebhook needs a url that starts with https://",
     );
   }
   const types = options?.types;
   if (types === undefined) return { url };
   if (!Array.isArray(types)) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: createWebhook types must be a list of signal kinds",
     );
   }
   const seen = new Set<string>();
   for (const kind of types) {
     if (!SIGNAL_KINDS.includes(kind) || seen.has(kind)) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: createWebhook types must be distinct signal kinds (${SIGNAL_KINDS.join(", ")}); an empty list takes every kind`,
       );
     }
@@ -351,7 +351,7 @@ export function webhookBody(
 
 /** The path of a webhook's delivery log, with `limit` when given. */
 export function deliveriesPath(
-  id: number,
+  id: number | bigint,
   options: ListWebhookDeliveriesOptions | undefined,
 ): string {
   const limit = options?.limit;
@@ -368,11 +368,16 @@ export function deliveriesPath(
  *
  * The signed content is `webhook-id`, a dot, `webhook-timestamp`, a dot and
  * the body. `webhook-signature` is a space-separated list of `v1,<base64>`
- * entries, and any one may match; each is compared in constant time. A
- * timestamp more than `toleranceSeconds` (default 300) from `now` in either
- * direction is refused. Header names are read without regard to case. The
- * body must be a JSON object whose top-level `id` is a string equal to
- * `webhook-id`.
+ * entries, and any one may match; each is compared in constant time.
+ * `webhook-signature` given on several header lines is read as their
+ * values joined with a space. `webhook-id` or `webhook-timestamp` given
+ * twice with the same value is read once; two different values are
+ * refused. `webhook-timestamp` is whole seconds in ASCII digits, leading
+ * zeros allowed, read as its number, and must fit a signed 64-bit integer.
+ * A timestamp more than `toleranceSeconds` (default 300) from `now` in
+ * either direction is refused. The base64 after `whsec_` may omit its
+ * padding. Header names are read without regard to case. The body must be
+ * a JSON object whose top-level `id` is a string equal to `webhook-id`.
  *
  * Throws {@link VerdifaxError} naming the check that failed. The secret is
  * never placed in an error message. A delivery is a copy: the pull feed and
@@ -387,13 +392,13 @@ export function verifyWebhook(
   const key = webhookSecretBytes(secret);
   const tolerance = options?.toleranceSeconds ?? DEFAULT_WEBHOOK_TOLERANCE_SECONDS;
   if (typeof tolerance !== "number" || !Number.isFinite(tolerance) || tolerance < 0) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: verifyWebhook toleranceSeconds must be a number of seconds of 0 or more",
     );
   }
   const now = options?.now ?? new Date();
   if (!(now instanceof Date) || Number.isNaN(now.getTime())) {
-    throw new VerdifaxError("verdifax: verifyWebhook now must be a valid Date");
+    throw new ValidationError("verdifax: verifyWebhook now must be a valid Date");
   }
   let raw: Buffer;
   if (typeof body === "string") {
@@ -401,7 +406,7 @@ export function verifyWebhook(
   } else if (body instanceof Uint8Array) {
     raw = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
   } else {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: verifyWebhook needs the body as the raw bytes received (a Buffer, Uint8Array or string), not parsed JSON",
     );
   }
@@ -412,7 +417,9 @@ export function verifyWebhook(
   if (!signatures) {
     throw new VerdifaxError("verdifax: webhook check failed: the webhook-signature header is missing");
   }
-  if (!/^[0-9]{1,15}$/.test(timestamp)) {
+  // Any number of ASCII digits, leading zeros allowed; the value must fit
+  // a signed 64-bit integer, as it does in Python, Go and R.
+  if (!/^[0-9]+$/.test(timestamp) || BigInt(timestamp) > MAX_INT64) {
     throw new VerdifaxError(
       "verdifax: webhook check failed: webhook-timestamp is not a whole number of seconds",
     );
@@ -496,14 +503,24 @@ export function signalEventHash(
     ["previousSignalHash", previousSignalHash],
   ] as const) {
     if (typeof value !== "string" || value.includes("\0")) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: signalEventHash ${name} must be text without a zero byte`,
       );
     }
   }
-  if (!Number.isSafeInteger(sequence) || sequence < 0) {
-    throw new VerdifaxError(
-      "verdifax: signalEventHash sequence must be a whole number of 0 or more",
+  // The same refusals as the R SDK's: hex hashes, an account label and a
+  // sequence from 1. Any kind passes, so a kind this SDK does not know
+  // still hashes.
+  validateHex64(entryHash, "signalEventHash entryHash");
+  validateHex64(previousSignalHash, "signalEventHash previousSignalHash");
+  if (!/^account-[1-9][0-9]{0,18}$/.test(account)) {
+    throw new ValidationError(
+      "verdifax: signalEventHash account must be an account label, for example account-7",
+    );
+  }
+  if (!Number.isSafeInteger(sequence) || sequence < 1) {
+    throw new ValidationError(
+      "verdifax: signalEventHash sequence must be a whole number of 1 or more",
     );
   }
   return createHash("sha256")
@@ -524,7 +541,7 @@ function given<T>(value: T | undefined, fallback: T): T {
 
 function requireAfter(after: unknown, method: string): void {
   if (!Number.isSafeInteger(after) || (after as number) < 0) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: ${method} after must be a whole number of 0 or more, the last sequence read`,
     );
   }
@@ -532,7 +549,7 @@ function requireAfter(after: unknown, method: string): void {
 
 function requireLimit(limit: unknown, method: string, max: number): void {
   if (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > max) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: ${method} limit must be a whole number from 1 to ${max}`,
     );
   }
@@ -544,7 +561,7 @@ function requireWait(wait: unknown, method: string): void {
     (wait as number) < 0 ||
     (wait as number) > MAX_SIGNAL_WAIT_SECONDS
   ) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: ${method} wait must be a whole number of seconds from 0 to ${MAX_SIGNAL_WAIT_SECONDS}`,
     );
   }
@@ -583,7 +600,7 @@ function withoutPadding(text: string): string {
 /** Every value of a header, by name without regard to case. */
 function headerValues(headers: WebhookHeaders, name: string): string[] {
   if (typeof headers !== "object" || headers === null) {
-    throw new VerdifaxError("verdifax: verifyWebhook needs the delivery's headers");
+    throw new ValidationError("verdifax: verifyWebhook needs the delivery's headers");
   }
   if (typeof (headers as { get?: unknown }).get === "function") {
     const value = (headers as { get(name: string): string | null }).get(name);
@@ -598,17 +615,23 @@ function headerValues(headers: WebhookHeaders, name: string): string[] {
   return out;
 }
 
-/** The one value of a header that must appear once. */
+/** The one value of a header. The same value given twice is read once;
+ *  two different values are refused. */
 function singleHeader(headers: WebhookHeaders, name: string): string {
   const values = headerValues(headers, name);
   if (values.length === 0 || values[0] === "") {
     throw new VerdifaxError(`verdifax: webhook check failed: the ${name} header is missing`);
   }
-  if (values.length > 1) {
-    throw new VerdifaxError(`verdifax: webhook check failed: the ${name} header appears more than once`);
+  if (values.some((value) => value !== values[0])) {
+    throw new VerdifaxError(
+      `verdifax: webhook check failed: the ${name} header appears more than once with different values`,
+    );
   }
   return values[0]!;
 }
+
+/** The largest signed 64-bit integer, the bound on webhook-timestamp. */
+const MAX_INT64 = 9223372036854775807n;
 
 /**
  * The runs among `events` whose allowing policy rule requires a person's

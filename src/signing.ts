@@ -18,8 +18,9 @@ import {
   verify,
 } from "node:crypto";
 
-import { VerdifaxError } from "./errors.js";
+import { ValidationError } from "./errors.js";
 import { withExecuteFlags } from "./helpers.js";
+import { validateHex64, validateJobName } from "./validation.js";
 import type {
   ApproverKeyProof,
   ExecuteRequest,
@@ -79,7 +80,7 @@ export function generateRequestKeyPair(): RequestKeyPair {
 export function loadSigningKey(key: Uint8Array | KeyObject): KeyObject {
   if (key instanceof KeyObject) return key;
   if (!(key instanceof Uint8Array) || key.length !== SIGNING_KEY_BYTES) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: signingKey must be the 32 raw bytes of an Ed25519 private key",
     );
   }
@@ -88,6 +89,50 @@ export function loadSigningKey(key: Uint8Array | KeyObject): KeyObject {
     format: "der",
     type: "pkcs8",
   });
+}
+
+/** Refuses a preimage field that is not text or holds a zero byte. The
+ *  fields are joined with single zero bytes, so a zero byte inside one
+ *  would let two different inputs give the same signed bytes. */
+function checkPreimageFields(method: string, fields: Record<string, unknown>): void {
+  for (const [name, value] of Object.entries(fields)) {
+    if (typeof value !== "string") {
+      throw new ValidationError(`verdifax: ${method} ${name} must be a string`);
+    }
+    if (value.includes("\0")) {
+      throw new ValidationError(`verdifax: ${method} ${name} must be text without a zero byte`);
+    }
+  }
+}
+
+/** Refuses a request to sign that has no program_id: the server refuses a
+ *  run without one, and the signature would cover an empty field. */
+function requireProgramId(req: ExecuteRequest, method: string): void {
+  if (typeof req?.program_id !== "string" || req.program_id === "") {
+    throw new ValidationError(`verdifax: ${method} needs program_id, the run's program id`);
+  }
+}
+
+/** Refuses any text in the request that holds an unpaired surrogate. Such
+ *  text has no UTF-8 form: JSON would carry it as an escape the server
+ *  reads as U+FFFD, so the signed text would not be the caller's. */
+function refuseLoneSurrogates(value: unknown, path: string): void {
+  if (typeof value === "string") {
+    if (/[\uD800-\uDFFF]/u.test(value)) {
+      throw new ValidationError(`verdifax: ${path} is not valid Unicode: it holds an unpaired surrogate`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, i) => refuseLoneSurrogates(item, `${path}[${i}]`));
+    return;
+  }
+  if (typeof value === "object" && value !== null && !(value instanceof Uint8Array)) {
+    for (const [name, item] of Object.entries(value)) {
+      refuseLoneSurrogates(name, `${path} key`);
+      refuseLoneSurrogates(item, `${path}.${name}`);
+    }
+  }
 }
 
 /** SHA-256 of the UTF-8 text as 64 lowercase hex characters. */
@@ -111,6 +156,14 @@ export function requestSignaturePreimage(fields: {
   signed_at: string;
   nonce: string;
 }): Buffer {
+  checkPreimageFields("requestSignaturePreimage", {
+    payload_hash: fields?.payload_hash,
+    program_id: fields?.program_id,
+    route_id: fields?.route_id,
+    registry_record_hash: fields?.registry_record_hash,
+    signed_at: fields?.signed_at,
+    nonce: fields?.nonce,
+  });
   return Buffer.from(
     [
       REQUEST_SIGNATURE_FORM,
@@ -141,6 +194,20 @@ export function requestSignaturePreimageV2(fields: {
   nonce: string;
 }): Buffer {
   const { job } = fields;
+  checkPreimageFields("requestSignaturePreimageV2", {
+    body_hash: fields?.body_hash,
+    payload_hash: fields?.payload_hash,
+    program_id: fields?.program_id,
+    route_id: fields?.route_id,
+    registry_record_hash: fields?.registry_record_hash,
+    ai_output_hash: fields?.ai_output_hash,
+    job_id: job?.job_id ?? "",
+    step_id: job?.step_id ?? "",
+    previous_record_hashes: (job?.previous_record_hashes ?? []).join(","),
+    external_previous: (job?.external_previous ?? []).join(","),
+    signed_at: fields?.signed_at,
+    nonce: fields?.nonce,
+  });
   return Buffer.from(
     [
       REQUEST_SIGNATURE_FORM_V2,
@@ -175,7 +242,19 @@ export function signRequestV2(
   req: ExecuteRequest,
   options: { signedAt?: string; nonce?: string } = {},
 ): SignedRequestBody {
+  requireProgramId(req, "signRequestV2");
+  return signRequestV2Body(signingKey, req, options);
+}
+
+/** {@link signRequestV2} without its program_id check, for the client's
+ *  own batch rows, which the server reports one by one. */
+export function signRequestV2Body(
+  signingKey: Uint8Array | KeyObject,
+  req: ExecuteRequest,
+  options: { signedAt?: string; nonce?: string } = {},
+): SignedRequestBody {
   const key = loadSigningKey(signingKey);
+  refuseLoneSurrogates(req, "request");
   const { request_signature: _unsigned, ...fields } = withExecuteFlags(req);
   const signed_request = JSON.stringify(fields);
   const signed_at = options.signedAt ?? signedAtNow();
@@ -183,9 +262,9 @@ export function signRequestV2(
   const preimage = requestSignaturePreimageV2({
     body_hash: sha256Hex(signed_request),
     payload_hash: sha256Hex(fields.payload_text || fields.payload || ""),
-    program_id: fields.program_id,
-    route_id: fields.route_id,
-    registry_record_hash: fields.registry_record_hash,
+    program_id: fields.program_id ?? "",
+    route_id: fields.route_id ?? "",
+    registry_record_hash: fields.registry_record_hash ?? "",
     ai_output_hash: fields.ai_output_text
       ? sha256Hex(fields.ai_output_text)
       : "",
@@ -218,13 +297,15 @@ export function signRequest(
   options: { signedAt?: string; nonce?: string } = {},
 ): RequestSignature {
   const key = loadSigningKey(signingKey);
+  requireProgramId(req, "signRequest");
+  refuseLoneSurrogates(req, "request");
   const signed_at = options.signedAt ?? signedAtNow();
   const nonce = options.nonce ?? randomBytes(16).toString("hex");
   const preimage = requestSignaturePreimage({
     payload_hash: sha256Hex(req.payload_text || req.payload || ""),
     program_id: req.program_id,
-    route_id: req.route_id,
-    registry_record_hash: req.registry_record_hash,
+    route_id: req.route_id ?? "",
+    registry_record_hash: req.registry_record_hash ?? "",
     signed_at,
     nonce,
   });
@@ -257,6 +338,11 @@ export function requestKeyChangePreimage(fields: {
   signed_at: string;
   nonce: string;
 }): Buffer {
+  checkPreimageFields("requestKeyChangePreimage", {
+    new_public_key: fields?.new_public_key,
+    signed_at: fields?.signed_at,
+    nonce: fields?.nonce,
+  });
   return Buffer.from(
     [
       REQUEST_KEY_CHANGE_FORM,
@@ -304,6 +390,19 @@ export function policyActivationPreimage(fields: {
   signed_at: string;
   nonce: string;
 }): Buffer {
+  checkPreimageFields("policyActivationPreimage", {
+    chain_id: fields?.chain_id,
+    document_hash: fields?.document_hash,
+    previous_activation_hash: fields?.previous_activation_hash,
+    signed_at: fields?.signed_at,
+    nonce: fields?.nonce,
+  });
+  // The same refusals as the Go SDK's: no change could carry these.
+  if (fields.chain_id === "") {
+    throw new ValidationError("verdifax: policyActivationPreimage chain_id is required");
+  }
+  validateHex64(fields.document_hash, "document_hash");
+  validateHex64(fields.previous_activation_hash, "previous_activation_hash");
   return Buffer.from(
     [
       POLICY_ACTIVATION_FORM,
@@ -361,6 +460,13 @@ export function ownerChangePreimage(fields: {
   signed_at: string;
   nonce: string;
 }): Buffer {
+  checkPreimageFields("ownerChangePreimage", {
+    account: fields?.account,
+    change: fields?.change,
+    subject: fields?.subject,
+    signed_at: fields?.signed_at,
+    nonce: fields?.nonce,
+  });
   return Buffer.from(
     [
       OWNER_CHANGE_FORM,
@@ -410,7 +516,7 @@ export function signOffPreimage(fields: {
   signed_at: string;
   nonce: string;
 }): Buffer {
-  const { target } = fields;
+  const target = checkedSignOffFields(fields);
   return Buffer.from(
     [
       SIGNOFF_FORM,
@@ -427,6 +533,59 @@ export function signOffPreimage(fields: {
     ].join("\0"),
     "utf8",
   );
+}
+
+const SIGNOFF_KINDS = new Set(["record", "receipt", "job"]);
+const SIGNOFF_DECISIONS = new Set(["approve", "reject"]);
+
+/** The sign-off fields checked as the R SDK checks them: hex hashes, a
+ *  known target kind, a run id above zero, a job id only for a job, a
+ *  decision of approve or reject, and no zero byte in any text. */
+function checkedSignOffFields(fields: {
+  chain_id: string;
+  previous_signoff_hash: string;
+  target: SignOffTarget;
+  decision: SignOffDecision;
+  note_hash: string;
+  signed_at: string;
+  nonce: string;
+}): SignOffTarget {
+  const method = "signOffPreimage";
+  const target = fields?.target;
+  if (typeof target !== "object" || target === null || Array.isArray(target)) {
+    throw new ValidationError(`verdifax: ${method} needs a target object`);
+  }
+  checkPreimageFields(method, {
+    chain_id: fields.chain_id,
+    previous_signoff_hash: fields.previous_signoff_hash,
+    "target.kind": target.kind,
+    "target.digest": target.digest,
+    "target.job_id": target.job_id ?? "",
+    decision: fields.decision,
+    note_hash: fields.note_hash,
+    signed_at: fields.signed_at,
+    nonce: fields.nonce,
+  });
+  validateHex64(fields.previous_signoff_hash, "previous_signoff_hash");
+  if (!SIGNOFF_KINDS.has(target.kind)) {
+    throw new ValidationError(`verdifax: ${method} target.kind must be record, receipt or job`);
+  }
+  if (!Number.isSafeInteger(target.run_id) || target.run_id <= 0) {
+    throw new ValidationError(`verdifax: ${method} target.run_id must be a whole number > 0`);
+  }
+  validateHex64(target.digest, "target.digest");
+  if (target.kind === "job") {
+    validateJobName(target.job_id as string, "target.job_id");
+  } else if (target.job_id !== undefined && target.job_id !== "") {
+    throw new ValidationError(`verdifax: ${method} target.job_id is for a job target only`);
+  }
+  if (!SIGNOFF_DECISIONS.has(fields.decision)) {
+    throw new ValidationError(`verdifax: ${method} decision must be approve or reject`);
+  }
+  if (fields.note_hash !== "") {
+    validateHex64(fields.note_hash, "note_hash");
+  }
+  return target;
 }
 
 /** The approver key's signature over one sign-off. `signedAt` and `nonce`

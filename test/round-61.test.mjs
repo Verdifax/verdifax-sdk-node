@@ -273,9 +273,7 @@ test("a head that does not match its page's next_after or the last event's hash 
     ["above next_after", headAs(3, "A")],
     ["above next_after, naming the last event's hash", { ...headAs(3, "A"), head_hash: eventHashOf(2) }],
     ["below next_after, naming the last event's hash", { ...headAs(1, "A"), head_hash: eventHashOf(2) }],
-    ["not an object", "head"],
     ["naming another event's hash", { ...headAs(2, "A"), head_hash: eventHashOf(1) }],
-    ["with no head_hash", { ...headAs(2, "A"), head_hash: undefined }],
   ]) {
     const pages = [pageText([event(1, "run.sealed", { run_id: 10 }), event(2, "run.sealed", { run_id: 11 })], 2, 2, pageHead), pageText([event(3, "run.sealed", { run_id: 12 })], 3, 3)];
     // A head that does match is kept by the same run.
@@ -301,6 +299,26 @@ test("a head that does not match its page's next_after or the last event's hash 
     );
     assert.equal(result.head, undefined, label);
     assert.deepEqual(result.reported, [], label);
+  }
+  // A head that is not a feed head at all (E-hpar-14) makes the page
+  // malformed: the follow stops there, as the Python SDK refuses it.
+  for (const [label, pageHead] of [
+    ["not an object", "head"],
+    ["with no head_hash", { ...headAs(2, "A"), head_hash: undefined }],
+  ]) {
+    const pages = [pageText([event(1, "run.sealed", { run_id: 10 }), event(2, "run.sealed", { run_id: 11 })], 2, 2, pageHead)];
+    await assert.rejects(
+      withServer(
+        (req, body, i) => ({ text: pages[i] ?? pages[0] }),
+        async (c) => {
+          for await (const _e of c.followSignals({ wait: 0 })) {
+            /* the first page is refused before any event */
+          }
+        },
+      ),
+      (err) => err instanceof SignalFeedError && /verdifax\.feed-head\.v1/.test(err.message),
+      label,
+    );
   }
 });
 

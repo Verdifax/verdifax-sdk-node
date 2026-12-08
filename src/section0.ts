@@ -10,7 +10,7 @@
 
 import { createHash } from "node:crypto";
 
-import { VerdifaxError } from "./errors.js";
+import { ValidationError } from "./errors.js";
 import type { Hex64 } from "./types.js";
 import { validateHex64 } from "./validation.js";
 
@@ -27,9 +27,21 @@ function requireHex64(value: string, name: string): void {
   try {
     validateHex64(value, name);
   } catch (err) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: section0: ${err instanceof Error ? err.message : String(err)}`,
     );
+  }
+}
+
+/** Refuses a field that is missing or not text: joined, undefined or null
+ *  would hash as an empty field and a number as its digits, so a missing
+ *  id would give a hash instead of an error. An empty string stays a
+ *  field, as in the other SDKs. */
+function requireText(fields: Record<string, unknown>, names: string[]): void {
+  for (const name of names) {
+    if (typeof fields[name] !== "string") {
+      throw new ValidationError(`verdifax: section0: ${name} must be a string`);
+    }
   }
 }
 
@@ -40,6 +52,7 @@ export function dseDispatchHash(fields: {
   program_id: Hex64;
   registry_record_hash: Hex64;
 }): Hex64 {
+  requireText(fields, ["envelope_id", "sequence_id"]);
   requireHex64(fields.program_id, "program_id");
   requireHex64(fields.registry_record_hash, "registry_record_hash");
   return sha256Hex(
@@ -61,6 +74,7 @@ export function dcaeClosureHash(fields: {
   zksp_binding_hash: Hex64;
   formal_verifier_status: string;
 }): Hex64 {
+  requireText(fields, ["envelope_id", "formal_verifier_status"]);
   requireHex64(fields.manifest_hash, "manifest_hash");
   requireHex64(fields.aer_hash, "aer_hash");
   requireHex64(fields.zksp_binding_hash, "zksp_binding_hash");
@@ -88,6 +102,8 @@ export function cresReceiptHash(fields: {
   dsar_reference: string;
   engine_version?: string;
 }): Hex64 {
+  requireText(fields, ["envelope_id", "field_path", "deletion_clock", "actor_id", "dsar_reference"]);
+  if (fields.engine_version !== undefined) requireText(fields, ["engine_version"]);
   requireHex64(fields.ciphertext_hash_at_shred, "ciphertext_hash_at_shred");
   return sha256Hex(
     [

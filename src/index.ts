@@ -57,6 +57,7 @@ export {
   NotFoundError,
   SignalFeedError,
   SignOffRefusedError,
+  ValidationError,
   VerdifaxError,
 } from "./errors.js";
 

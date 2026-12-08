@@ -122,7 +122,8 @@ test("searchRuns with no filters sends no query", async () => {
     (c) => c.searchRuns(),
   );
   assert.equal(seen[0].url, "/runs/search");
-  assert.deepEqual(result, { runs: [], total: 0 });
+  // No total in the answer gives null (E-mcp-par-15).
+  assert.deepEqual(result, { runs: [], total: null });
 });
 
 test("exportRuns sends from, to and format=json and returns the parsed body", async () => {
@@ -262,7 +263,7 @@ test("a signed batch gives each row its own signature and nonce", async () => {
   const rows = [ROW, ROW, { ...ROW, payload_text: "other" }];
   const original = JSON.stringify(rows);
   const { seen } = await withServer(
-    () => json({ ok: true, results: [] }),
+    () => json({ ok: true, results: [0, 1, 2].map((index) => ({ index, ok: true })) }),
     (c) => c.executeBatch(rows),
     { signingKey: SEED },
   );
@@ -279,7 +280,7 @@ test("a signed batch gives each row its own signature and nonce", async () => {
 
 test("a signed batch sends a row with missing fields for the server to report", async () => {
   const { seen } = await withServer(
-    () => json({ ok: true, results: [] }),
+    () => json({ ok: true, results: [{ index: 0, ok: false, error: "program_id is required" }] }),
     (c) => c.executeBatch([{ payload_text: "x" }]),
     { signingKey: SEED },
   );
@@ -289,7 +290,7 @@ test("a signed batch sends a row with missing fields for the server to report", 
 test("executeBatch accepts exactly 1,000 rows and refuses 1,001 without a request", async () => {
   assert.equal(MAX_BATCH_ROWS, 1000);
   const { seen } = await withServer(
-    () => json({ ok: true, results: [] }),
+    () => json({ ok: true, results: Array.from({ length: 1000 }, (_, index) => ({ index, ok: true })) }),
     async (c) => {
       await c.executeBatch(Array(1000).fill(ROW));
       await assert.rejects(

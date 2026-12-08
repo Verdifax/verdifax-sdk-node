@@ -6,7 +6,7 @@
 
 import { createHash } from "node:crypto";
 
-import { VerdifaxError } from "./errors.js";
+import { ValidationError } from "./errors.js";
 import type { AccountStopSubjectFields, AllowedTool } from "./types.js";
 import { requirePositiveId } from "./validation.js";
 
@@ -55,10 +55,10 @@ export function stopScopeOf(
   const s = signoffs ?? "accept";
   const w = webhooks ?? "continue";
   if (typeof s !== "string" || !STOP_SIGNOFFS.has(s)) {
-    throw new VerdifaxError("verdifax: a stop's signoffs must be accept or refuse");
+    throw new ValidationError("verdifax: a stop's signoffs must be accept or refuse");
   }
   if (typeof w !== "string" || !STOP_WEBHOOKS.has(w)) {
-    throw new VerdifaxError("verdifax: a stop's webhooks must be continue or pause");
+    throw new ValidationError("verdifax: a stop's webhooks must be continue or pause");
   }
   return { signoffs: s as "accept" | "refuse", webhooks: w as "continue" | "pause" };
 }
@@ -68,10 +68,10 @@ export function stopScopeOf(
 export function stopReasonHash(reason: unknown): string {
   if (reason === undefined || reason === null || reason === "") return "";
   if (typeof reason !== "string" || /[\uD800-\uDFFF]/u.test(reason)) {
-    throw new VerdifaxError("verdifax: a stop's reason must be text");
+    throw new ValidationError("verdifax: a stop's reason must be text");
   }
   if (Buffer.byteLength(reason, "utf8") > MAX_STOP_REASON_BYTES) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: a stop's reason must be at most ${MAX_STOP_REASON_BYTES} bytes; only its SHA-256 is sealed`,
     );
   }
@@ -85,29 +85,29 @@ export function stopReasonHash(reason: unknown): string {
  *  `reason_sha256=` and the reason's SHA-256 (nothing when there is no
  *  reason), joined by single spaces. It is signed over
  *  {@link ownerChangePreimage} with the change `account.stopped` or
- *  `account.resumed`. Bad input throws {@link VerdifaxError}. */
+ *  `account.resumed`. Bad input throws {@link ValidationError}. */
 export function accountStopSubject(fields: AccountStopSubjectFields): string {
   if (typeof fields !== "object" || fields === null) {
-    throw new VerdifaxError("verdifax: accountStopSubject needs its fields");
+    throw new ValidationError("verdifax: accountStopSubject needs its fields");
   }
   const { action, keyId, signoffs, webhooks, liftsSequence, reason } = fields;
   requirePositiveId(keyId, "keyId");
   const reasonHash = stopReasonHash(reason);
   if (action === "stop") {
     if (liftsSequence !== undefined && liftsSequence !== null) {
-      throw new VerdifaxError("verdifax: a stop names no liftsSequence; a resume lifts a stop");
+      throw new ValidationError("verdifax: a stop names no liftsSequence; a resume lifts a stop");
     }
     const scope = stopScopeOf(signoffs, webhooks);
     return `stop key=${keyId} signoffs=${scope.signoffs} webhooks=${scope.webhooks} reason_sha256=${reasonHash}`;
   }
   if (action === "resume") {
     if ((signoffs !== undefined && signoffs !== null) || (webhooks !== undefined && webhooks !== null)) {
-      throw new VerdifaxError("verdifax: a resume names no scope");
+      throw new ValidationError("verdifax: a resume names no scope");
     }
     requirePositiveId(liftsSequence as number, "liftsSequence");
     return `resume key=${keyId} lifts=${liftsSequence} reason_sha256=${reasonHash}`;
   }
-  throw new VerdifaxError("verdifax: accountStopSubject action must be stop or resume");
+  throw new ValidationError("verdifax: accountStopSubject action must be stop or resume");
 }
 
 /** An allowlist checked as the server checks it: one or more distinct
@@ -115,20 +115,20 @@ export function accountStopSubject(fields: AccountStopSubjectFields): string {
  *  list as given; the server seals it sorted. */
 export function checkedAllowedTools(tools: unknown): AllowedTool[] {
   if (!Array.isArray(tools) || tools.length === 0) {
-    throw new VerdifaxError("verdifax: allowedTools must name one or more tools, or be left out");
+    throw new ValidationError("verdifax: allowedTools must name one or more tools, or be left out");
   }
   const seen = new Set<string>();
   for (const tool of tools as unknown[]) {
     if (typeof tool === "string" && Object.hasOwn(NEVER_GRANTED, tool)) {
-      throw new VerdifaxError(`verdifax: allowedTools: ${tool} can never be granted: ${NEVER_GRANTED[tool]}`);
+      throw new ValidationError(`verdifax: allowedTools: ${tool} can never be granted: ${NEVER_GRANTED[tool]}`);
     }
     if (typeof tool !== "string" || !(ALLOWED_TOOLS as readonly string[]).includes(tool)) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: allowedTools: ${JSON.stringify(tool)} is not a tool; the names are ${ALLOWED_TOOLS.join(", ")}`,
       );
     }
     if (seen.has(tool)) {
-      throw new VerdifaxError(`verdifax: allowedTools names ${tool} twice`);
+      throw new ValidationError(`verdifax: allowedTools names ${tool} twice`);
     }
     seen.add(tool);
   }

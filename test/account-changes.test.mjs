@@ -495,7 +495,7 @@ test("every body the SDK sends to a run route holds only fields the server defin
     policy_context: { actor_type: "agent", data_quality: { source: "crm", checks: [{ name: "fresh", result: "pass" }] } },
     expected_policy_hash: "3".repeat(64),
   };
-  const sealed = { json: { ok: true, run_id: 1, record_hash: "4".repeat(64), results: [{ ok: true }] } };
+  const sealed = { json: { ok: true, run_id: 1, record_hash: "4".repeat(64), results: [{ index: 0, ok: true }, { index: 1, ok: true }] } };
   for (const signingKey of [undefined, SEED]) {
     const { seen } = await withServer(() => sealed, async (c) => {
       await c.execute(row);

@@ -155,7 +155,7 @@ From 1.0, a breaking change needs a new major version. See [CHANGELOG.md](CHANGE
 
 ## Settings
 
-`new VerdifaxClient(config)` takes these options. `fromEnv()` reads the same settings from the environment.
+`new VerdifaxClient(config)` takes these options. `fromEnv()` reads the same settings from the environment. `fromEnv(overrides)` takes the same options as an object, and each one given beats its environment variable.
 
 | Setting | Option | Environment variable | Default |
 | --- | --- | --- | --- |
@@ -166,7 +166,7 @@ From 1.0, a breaking change needs a new major version. See [CHANGELOG.md](CHANGE
 | Retries | `maxRetries` | `VERDIFAX_MAX_RETRIES` | 3 |
 | First retry delay | `retryBaseDelayMs` | none | 200 ms |
 
-GET, HEAD and OPTIONS requests are retried after a network failure or an HTTP 429, 502, 503 or 504, with exponential backoff and full jitter. POST is never retried.
+GET, HEAD and OPTIONS requests are retried after a network failure (including one while the body is read) or an HTTP 429, 502, 503 or 504, with exponential backoff and full jitter. When the answer carries a `Retry-After` of whole seconds, the next try waits at least that long; a `Retry-After` over 60 seconds is not waited out, and the call throws that answer's error at once. POST is never retried. The timeout covers each answer, its body included.
 
 ## Batch runs
 
@@ -213,7 +213,7 @@ console.log(job.signedRequests); // step id to signed text, when the client sign
 
 `job.step(stepId, options)` takes everything `attest` takes, plus `after`, `external_previous` and `final`, and returns what `attest` returns. `after` lists step ids in this job. Without it, a step follows the one run just before it through this helper, and the first step follows nothing. An `after` that names an unknown step throws a `VerdifaxError` before anything is sent.
 
-A refused or halted step stays in the map, so a later step can follow it. `job.step` records its hash and signed text, then throws the same `APIError` that `attest` throws, with the hash in `err.recordHash`. A step that sealed nothing, such as a timeout or a 409, is not in the map and does not move the default `after`, so it can run again under the same id. To run branches at the same time, give each one its `after`. An empty `after` starts another root step.
+A refused or halted step stays in the map, so a later step can follow it. `job.step` records its hash and signed text, then throws the same `APIError` that `attest` throws, with the hash in `err.recordHash`. A step whose run failed (a 422 that carries no stored deny, halt or attestation-gap receipt, whatever stage it names) is not recorded: the server gives the step back, so send it again under the same step id. A step that sealed nothing, such as a timeout or a 409, is not in the map and does not move the default `after`, so it can run again under the same id. To run branches at the same time, give each one its `after`. An empty `after` starts another root step.
 
 A successful step records `record_hash`, or `manifest_hash` if the response has no `record_hash`. If it has neither, `job.step` throws a `VerdifaxError`, so the map never silently gets a gap. A mistyped option such as `afer` is refused before sending, so a typo cannot silently drop a link.
 
@@ -524,7 +524,7 @@ http
   .listen(8080);
 ```
 
-`verifyWebhook` reads the `webhook-id`, `webhook-timestamp` and `webhook-signature` headers without regard to case. It refuses a timestamp more than `toleranceSeconds` (default 300) from `now` in either direction, accepts the delivery when any one `v1` signature matches, compares in constant time and returns the parsed CloudEvent. It throws `VerdifaxError` naming the check that failed, and never puts the secret in a message.
+`verifyWebhook` reads the `webhook-id`, `webhook-timestamp` and `webhook-signature` headers without regard to case. A header given twice with the same value is read once and two different values are refused, except `webhook-signature`, whose lines are joined with a space. The timestamp is whole seconds in ASCII digits, leading zeros allowed, and must fit a signed 64-bit integer. The base64 after `whsec_` may omit its padding. It refuses a timestamp more than `toleranceSeconds` (default 300) from `now` in either direction, accepts the delivery when any one `v1` signature matches, compares in constant time and returns the parsed CloudEvent. It throws `VerdifaxError` naming the check that failed, and never puts the secret in a message.
 
 A webhook delivery is a copy: the pull feed and the public log are the record. A delivery can fail or arrive more than once, so store `data.sequence` and read the feed from the last one you stored. `listWebhookDeliveries(id, { limit })` shows each delivery's status and attempts, newest first. `deleteWebhook` ends a subscription, and its events stay in the feed.
 
@@ -564,7 +564,7 @@ The export states what the server stored, not a verdict. A call that never reach
 
 ## Provider helpers
 
-`attestClaudeResponse` and `attestOpenAIResponse` attest a prompt and response as one payload: canonical JSON, exactly `{"prompt":...,"provider":...,"response":...}` with sorted keys and no extra whitespace, UTF-8, with `provider` set to `anthropic` or `openai`. `formatProviderPayload` builds that text. All four Verdifax SDKs produce the same bytes. A helper call from an earlier version used a different payload, so it gave a different hash for the same text; records already stored are not touched.
+`attestClaudeResponse` and `attestOpenAIResponse` attest a prompt and response as one payload: canonical JSON, exactly `{"prompt":...,"provider":...,"response":...}` with sorted keys and no extra whitespace, UTF-8, with `provider` set to `anthropic` or `openai`. `formatProviderPayload` builds that text. Its `response` may also be a `Uint8Array`: UTF-8 bytes are carried as their text, and other bytes as `base64:` and their standard base64. All four Verdifax SDKs produce the same bytes. A helper call from an earlier version used a different payload, so it gave a different hash for the same text; records already stored are not touched.
 
 ```typescript
 await client.attestClaudeResponse({
@@ -633,6 +633,8 @@ try {
   }
 }
 ```
+
+Each of the three keeps the server's parsed JSON answer in `err.responseBody` when it was a JSON object. A bad argument is refused before anything is sent with `ValidationError`, a `VerdifaxError`.
 
 ## Request signing
 

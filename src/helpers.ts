@@ -4,7 +4,7 @@
 
 import { createHmac } from "node:crypto";
 
-import { VerdifaxError } from "./errors.js";
+import { ValidationError } from "./errors.js";
 import type {
   DataUse,
   ExecuteRequest,
@@ -23,19 +23,43 @@ import { validateHex64, validateJobName } from "./validation.js";
  * `{"prompt":...,"provider":...,"response":...}`. All four SDKs produce the
  * same bytes, and a shared test vector holds them to it.
  *
+ * `response` may also be bytes (a Uint8Array or Buffer), as in Python:
+ * UTF-8 bytes are carried as their text, and other bytes as `base64:` and
+ * their standard base64.
+ *
  * Text with an unpaired surrogate has no UTF-8 form and is refused.
  */
 export function formatProviderPayload(
   provider: string,
   prompt: string,
-  response: string,
+  response: string | Uint8Array,
 ): string {
+  if (response instanceof Uint8Array) {
+    response = responseBytesText(response);
+  }
+  // Each of the three is text: a missing prompt would drop its key and the
+  // payload would leave the shared three-key form.
+  for (const [name, text] of [["provider", provider], ["prompt", prompt], ["response", response]] as const) {
+    if (typeof text !== "string") {
+      throw new ValidationError(`verdifax: provider payload ${name} must be a string`);
+    }
+  }
   if ([provider, prompt, response].some((text) => /[\uD800-\uDFFF]/u.test(text))) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: provider payload text cannot be encoded as UTF-8",
     );
   }
   return JSON.stringify({ prompt, provider, response });
+}
+
+/** Response bytes as payload text: their UTF-8 text, or `base64:` and their
+ *  standard base64 when they are not UTF-8. */
+function responseBytesText(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return "base64:" + Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
 }
 
 /** A field counts as provided unless it is null, undefined, empty text or false. */
@@ -73,7 +97,7 @@ export function refuseCallerOriginHashes(
 ): void {
   const origin = substance?.origin as Record<string, unknown> | undefined;
   if (origin?.source_ip_hash || origin?.user_agent_hash) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: request_substance.origin.source_ip_hash and user_agent_hash are computed by the server and cannot be supplied",
     );
   }
@@ -97,7 +121,7 @@ export function refuseUnknownFields(
 ): void {
   for (const name of Object.keys(value)) {
     if (!Object.hasOwn(known, name)) {
-      throw new VerdifaxError(`verdifax: ${label} has an unknown field: ${name}`);
+      throw new ValidationError(`verdifax: ${label} has an unknown field: ${name}`);
     }
   }
 }
@@ -106,7 +130,7 @@ export function refuseUnknownFields(
 function sortedUnique(hashes: readonly string[] | undefined, fieldName: string): string[] {
   if (hashes === undefined) return [];
   if (!Array.isArray(hashes) || hashes.some((hash) => typeof hash !== "string")) {
-    throw new VerdifaxError(`verdifax: ${fieldName} must be a list of strings`);
+    throw new ValidationError(`verdifax: ${fieldName} must be a list of strings`);
   }
   return [...new Set(hashes as string[])].sort();
 }
@@ -116,13 +140,13 @@ function sortedUnique(hashes: readonly string[] | undefined, fieldName: string):
  *  `final` left out. */
 export function normalizedJob(job: JobLink): JobLink {
   if (typeof job !== "object" || job === null || Array.isArray(job)) {
-    throw new VerdifaxError("verdifax: job must be an object");
+    throw new ValidationError("verdifax: job must be an object");
   }
   refuseUnknownFields(job, JOB_FIELDS, "job");
   validateJobName(job.job_id, "job_id");
   validateJobName(job.step_id, "step_id");
   if (job.final !== undefined && typeof job.final !== "boolean") {
-    throw new VerdifaxError("verdifax: job.final must be true or false");
+    throw new ValidationError("verdifax: job.final must be true or false");
   }
   const out: JobLink = { job_id: job.job_id, step_id: job.step_id };
   const previous = sortedUnique(job.previous_record_hashes, "previous_record_hashes");
@@ -216,17 +240,17 @@ function plainObject(value: unknown): value is Record<string, unknown> {
  *  a copy with undefined keys left out. */
 function checkedDataQuality(value: unknown): DataQuality {
   if (!plainObject(value)) {
-    throw new VerdifaxError("verdifax: policy_context.data_quality must be an object");
+    throw new ValidationError("verdifax: policy_context.data_quality must be an object");
   }
   refuseUnknownFields(value, DATA_QUALITY_FIELDS, "policy_context.data_quality");
   const out: DataQuality = {};
   const { source, as_of, checks } = value;
   if (source !== undefined) {
     if (typeof source !== "string") {
-      throw new VerdifaxError("verdifax: policy_context.data_quality.source must be a string");
+      throw new ValidationError("verdifax: policy_context.data_quality.source must be a string");
     }
     if (Buffer.byteLength(source, "utf8") > MAX_DATA_SOURCE_BYTES) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: policy_context.data_quality.source is longer than ${MAX_DATA_SOURCE_BYTES} bytes`,
       );
     }
@@ -234,7 +258,7 @@ function checkedDataQuality(value: unknown): DataQuality {
   }
   if (as_of !== undefined) {
     if (typeof as_of !== "string" || (as_of !== "" && !validAsOf(as_of))) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: policy_context.data_quality.as_of must be a time of the form 2026-11-11T09:00:00Z or 2026-11-11T09:00:00+05:30",
       );
     }
@@ -242,17 +266,17 @@ function checkedDataQuality(value: unknown): DataQuality {
   }
   if (checks !== undefined) {
     if (!Array.isArray(checks)) {
-      throw new VerdifaxError("verdifax: policy_context.data_quality.checks must be a list");
+      throw new ValidationError("verdifax: policy_context.data_quality.checks must be a list");
     }
     if (checks.length > MAX_DATA_CHECKS) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: policy_context.data_quality names more than ${MAX_DATA_CHECKS} checks`,
       );
     }
     const seen = new Set<string>();
     out.checks = checks.map((check: unknown) => {
       if (!plainObject(check)) {
-        throw new VerdifaxError("verdifax: each policy_context.data_quality check must be an object");
+        throw new ValidationError("verdifax: each policy_context.data_quality check must be an object");
       }
       refuseUnknownFields(check, DATA_CHECK_FIELDS, "policy_context.data_quality check");
       const { name, result } = check;
@@ -262,13 +286,13 @@ function checkedDataQuality(value: unknown): DataQuality {
         Buffer.byteLength(name, "utf8") > MAX_DATA_CHECK_NAME_BYTES ||
         seen.has(name)
       ) {
-        throw new VerdifaxError(
+        throw new ValidationError(
           `verdifax: each policy_context.data_quality check needs a distinct name of at most ${MAX_DATA_CHECK_NAME_BYTES} bytes`,
         );
       }
       seen.add(name);
       if (typeof result !== "string" || !DATA_CHECK_RESULTS.includes(result)) {
-        throw new VerdifaxError(
+        throw new ValidationError(
           `verdifax: policy_context.data_quality check ${JSON.stringify(name)} has a result that is not pass, fail or warn`,
         );
       }
@@ -287,17 +311,17 @@ function checkedDataQuality(value: unknown): DataQuality {
  *  colons or hyphens, so no space or `@` can be written in one. No other
  *  field is accepted. An empty `categories` list or `reference` is a value
  *  left out, as the server reads it. Verdifax seals the declaration as
- *  made and does not check it. Throws {@link VerdifaxError} naming the
+ *  made and does not check it. Throws {@link ValidationError} naming the
  *  first problem. */
 export function validateDataUse(value: unknown): DataUse {
   if (!plainObject(value)) {
-    throw new VerdifaxError("verdifax: policy_context.data_use must be an object");
+    throw new ValidationError("verdifax: policy_context.data_use must be an object");
   }
   refuseUnknownFields(value, DATA_USE_FIELDS, "policy_context.data_use");
   const { purpose, basis, categories, reference } = value;
   for (const [name, code] of [["purpose", purpose], ["basis", basis]] as const) {
     if (typeof code !== "string" || !DATA_USE_CODE.test(code)) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: policy_context.data_use.${name} is required and must be a code of the form ${DATA_USE_CODE.source}`,
       );
     }
@@ -305,17 +329,17 @@ export function validateDataUse(value: unknown): DataUse {
   const out: DataUse = { purpose: purpose as string, basis: basis as string };
   if (categories !== undefined) {
     if (!Array.isArray(categories)) {
-      throw new VerdifaxError("verdifax: policy_context.data_use.categories must be a list");
+      throw new ValidationError("verdifax: policy_context.data_use.categories must be a list");
     }
     if (categories.length > MAX_DATA_USE_CATEGORIES) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: policy_context.data_use names more than ${MAX_DATA_USE_CATEGORIES} categories`,
       );
     }
     const seen = new Set<string>();
     for (const category of categories as unknown[]) {
       if (typeof category !== "string" || !DATA_USE_CODE.test(category) || seen.has(category)) {
-        throw new VerdifaxError(
+        throw new ValidationError(
           `verdifax: policy_context.data_use.categories must be distinct codes of the form ${DATA_USE_CODE.source}`,
         );
       }
@@ -325,7 +349,7 @@ export function validateDataUse(value: unknown): DataUse {
   }
   if (reference !== undefined) {
     if (typeof reference !== "string" || (reference !== "" && !DATA_USE_REFERENCE.test(reference))) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: policy_context.data_use.reference must be hmac-sha256: and 64 lowercase hex digits, a keyed digest computed on your own machine (hmacSha256Reference)",
       );
     }
@@ -341,18 +365,18 @@ export function validateDataUse(value: unknown): DataUse {
  *  digest is sent and sealed. `key` is a secret of at least 32 bytes that
  *  you keep; the same key and identifier always give the same reference.
  *  Verdifax seals the reference as declared and never checks it. Throws
- *  {@link VerdifaxError} for a shorter key or an empty identifier. */
+ *  {@link ValidationError} for a shorter key or an empty identifier. */
 export function hmacSha256Reference(key: Uint8Array, id: string): string {
   if (!(key instanceof Uint8Array) || key.length < MIN_REFERENCE_KEY_BYTES) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: hmacSha256Reference needs a key of at least ${MIN_REFERENCE_KEY_BYTES} bytes`,
     );
   }
   if (typeof id !== "string" || id === "") {
-    throw new VerdifaxError("verdifax: hmacSha256Reference needs a non-empty identifier");
+    throw new ValidationError("verdifax: hmacSha256Reference needs a non-empty identifier");
   }
   if (/[\uD800-\uDFFF]/u.test(id)) {
-    throw new VerdifaxError("verdifax: hmacSha256Reference identifier has no UTF-8 form");
+    throw new ValidationError("verdifax: hmacSha256Reference identifier has no UTF-8 form");
   }
   return "hmac-sha256:" + createHmac("sha256", key).update(Buffer.from(id, "utf8")).digest("hex");
 }
@@ -363,7 +387,7 @@ function refuseOutsideList(
   fieldName: string,
 ): void {
   if (typeof value !== "string" || !allowed.includes(value)) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: policy_context.${fieldName} must be one of ${allowed.join(", ")}`,
     );
   }
@@ -375,7 +399,7 @@ function refuseOutsideList(
  *  value. A key set to undefined counts as left out. Returns a copy. */
 export function checkedPolicyContext(context: PolicyContext): PolicyContext {
   if (typeof context !== "object" || context === null || Array.isArray(context)) {
-    throw new VerdifaxError("verdifax: policy_context must be an object");
+    throw new ValidationError("verdifax: policy_context must be an object");
   }
   refuseUnknownFields(context, POLICY_CONTEXT_FIELDS, "policy_context");
   const out: PolicyContext = {};
@@ -395,7 +419,7 @@ export function checkedPolicyContext(context: PolicyContext): PolicyContext {
   }
   if (mfa_satisfied !== undefined) {
     if (typeof mfa_satisfied !== "boolean") {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: policy_context.mfa_satisfied must be true or false",
       );
     }
@@ -403,7 +427,7 @@ export function checkedPolicyContext(context: PolicyContext): PolicyContext {
   }
   if (session_age_seconds !== undefined) {
     if (!Number.isSafeInteger(session_age_seconds) || session_age_seconds < 0) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: policy_context.session_age_seconds must be a whole number of seconds, not negative",
       );
     }
@@ -415,10 +439,10 @@ export function checkedPolicyContext(context: PolicyContext): PolicyContext {
   }
   if (object_id !== undefined) {
     if (typeof object_id !== "string") {
-      throw new VerdifaxError("verdifax: policy_context.object_id must be a string");
+      throw new ValidationError("verdifax: policy_context.object_id must be a string");
     }
     if (Buffer.byteLength(object_id, "utf8") > MAX_POLICY_OBJECT_ID_BYTES) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: policy_context.object_id is longer than ${MAX_POLICY_OBJECT_ID_BYTES} bytes`,
       );
     }
@@ -452,7 +476,7 @@ function refuseActorFactsWithoutActor(
     context.mfa_satisfied === true ||
     (context.session_age_seconds ?? 0) !== 0;
   if (declaresActor && attested?.attested !== true) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: policy_context.actor_type, mfa_satisfied and session_age_seconds describe the attested actor; send attested_context with the actor, for example its actor_id",
     );
   }
@@ -525,7 +549,7 @@ function checkClientFields(context: Record<string, unknown>): void {
       !/^[\x20-\x7e]*$/.test(value) ||
       value.trim() !== value
     ) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: attested_context.${name} must be at most ${MAX_CLIENT_FIELD_BYTES} characters of printable ASCII with no leading or trailing space`,
       );
     }
@@ -536,9 +560,17 @@ function checkClientFields(context: Record<string, unknown>): void {
  *  attested_context key the server does not read. */
 export function refuseUnknownRequestFields(req: object, label = "request"): void {
   if (typeof req !== "object" || req === null || Array.isArray(req)) {
-    throw new VerdifaxError(`verdifax: ${label} must be an object`);
+    throw new ValidationError(`verdifax: ${label} must be an object`);
   }
   refuseUnknownFields(req, EXECUTE_FIELD_SET, label);
+  // signed_request is the text a client with a signingKey signs and sends.
+  // From a caller it would ride beside the request, or inside the signed
+  // text, and come back on the result as if this client had signed it.
+  if ((req as { signed_request?: unknown }).signed_request !== undefined) {
+    throw new ValidationError(
+      `verdifax: ${label} cannot carry signed_request: a client with a signingKey builds it`,
+    );
+  }
   const context = (req as ExecuteRequest).attested_context;
   if (typeof context === "object" && context !== null) {
     refuseUnknownFields(context, ATTESTED_CONTEXT_FIELDS, "attested_context");

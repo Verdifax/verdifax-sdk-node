@@ -7,7 +7,7 @@
  * SDK's type system surfaces the failure as a typed error.
  */
 
-import { VerdifaxError } from "./errors.js";
+import { ValidationError } from "./errors.js";
 
 /** Throws unless `value` is exactly 64 lowercase hex characters , 
  *  the §0-canonical SHA-256 encoding the orchestrator expects for
@@ -15,14 +15,14 @@ import { VerdifaxError } from "./errors.js";
  *  ciphertext_hash. */
 export function validateHex64(value: string, fieldName: string): void {
   if (typeof value !== "string" || value.length !== 64) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: ${fieldName} must be 64 hex characters (got ${
         typeof value === "string" ? value.length : typeof value
       })`,
     );
   }
   if (!/^[0-9a-f]{64}$/.test(value)) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: ${fieldName} must contain only lowercase hex (0-9, a-f)`,
     );
   }
@@ -34,15 +34,15 @@ export function validateHex64(value: string, fieldName: string): void {
  *  subset by default to catch typos early. */
 export function validateRouteId(value: string): void {
   if (!value || typeof value !== "string") {
-    throw new VerdifaxError("verdifax: route_id is required");
+    throw new ValidationError("verdifax: route_id is required");
   }
   if (value.length > 256) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: route_id is too long (${value.length} > 256)`,
     );
   }
   if (!/^[\x20-\x7E]+$/.test(value)) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: route_id contains non-printable-ASCII character",
     );
   }
@@ -52,7 +52,7 @@ export function validateRouteId(value: string): void {
  *  dots, underscores, colons or dashes, the server's own rule. */
 export function validateJobName(value: string, fieldName: string): void {
   if (typeof value !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(value)) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       `verdifax: ${fieldName} must be 1 to 128 letters, digits, dots, underscores, colons or dashes`,
     );
   }
@@ -62,8 +62,24 @@ export function validateJobName(value: string, fieldName: string): void {
  *  reach a path or a body. */
 export function requirePositiveId(id: number, name: string): void {
   if (!Number.isSafeInteger(id) || id <= 0) {
-    throw new VerdifaxError(`verdifax: ${name} must be a whole number > 0`);
+    throw new ValidationError(`verdifax: ${name} must be a whole number > 0`);
   }
+}
+
+const MAX_INT64 = 2n ** 63n - 1n;
+
+/** Refuses an id that goes only in a path unless it is a whole number above
+ *  zero: a safe integer, or a BigInt up to 2^63 - 1, which is sent in full,
+ *  as the Python, Go and R SDKs send a large id. A Number above 2^53 has
+ *  already lost digits, so it is still refused. */
+export function requirePathId(id: number | bigint, name: string): void {
+  if (typeof id === "bigint") {
+    if (id <= 0n || id > MAX_INT64) {
+      throw new ValidationError(`verdifax: ${name} must be a whole number > 0 that fits in 64 bits`);
+    }
+    return;
+  }
+  requirePositiveId(id, name);
 }
 
 /** The `asOwner` option, refused unless it is true, false or left out. */
@@ -73,7 +89,7 @@ export function asOwnerOf(
 ): boolean {
   const asOwner = options?.asOwner;
   if (asOwner !== undefined && typeof asOwner !== "boolean") {
-    throw new VerdifaxError(`verdifax: ${method} asOwner must be true or false`);
+    throw new ValidationError(`verdifax: ${method} asOwner must be true or false`);
   }
   return asOwner === true;
 }

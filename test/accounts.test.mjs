@@ -284,7 +284,8 @@ test("listAccountRuns pages GET /account/runs and returns runs and total", async
 
 test("listAccountRuns gives an empty list when the server sends none", async () => {
   const { result } = await withServer(() => ({ json: { ok: true } }), (c) => c.listAccountRuns());
-  assert.deepEqual(result, { runs: [], total: 0 });
+  // No total in the answer gives null (E-mcp-par-15).
+  assert.deepEqual(result, { runs: [], total: null });
 });
 
 test("exportAccountRuns sends the period and format=json and keeps the account fields", async () => {

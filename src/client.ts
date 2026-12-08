@@ -4,6 +4,7 @@ import {
   AuthError,
   NotFoundError,
   SignOffRefusedError,
+  ValidationError,
   VerdifaxError,
 } from "./errors.js";
 import {
@@ -27,6 +28,7 @@ import {
   sha256Hex,
   signOffSignature,
   signRequestV2,
+  signRequestV2Body,
 } from "./signing.js";
 import {
   EXECUTE_FIELDS,
@@ -158,6 +160,7 @@ import type {
 } from "./types.js";
 import {
   asOwnerOf,
+  requirePathId,
   requirePositiveId,
   validateHex64,
   validateJobName,
@@ -206,6 +209,9 @@ const HEADER_EXPORT_TOTAL = "X-Verdifax-Total";
 const HEADER_EXPORT_TRUNCATED = "X-Verdifax-Truncated";
 
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+// The longest Retry-After a retried GET waits for. A longer one, such as a
+// daily quota, returns the answer at once instead of holding the call.
+const MAX_RETRY_AFTER_SECONDS = 60;
 
 /** The most rows POST /execute/batch accepts in one request. */
 export const MAX_BATCH_ROWS = 1000;
@@ -247,6 +253,18 @@ const PROVIDER_ARGS: Record<string, true> = Object.fromEntries(
     ...EXECUTE_FIELDS,
   ].map((name) => [name, true]),
 );
+
+/** How `request` reads a successful answer: parsed JSON, the text with its
+ *  headers, or the bytes. */
+type ResponseMode = "json" | "raw" | "bytes";
+
+/** The whole seconds a Retry-After header names, or undefined when it is
+ *  missing or not plain digits (an HTTP date, say), so the normal backoff
+ *  applies. */
+function retryAfterSeconds(header: string | null): number | undefined {
+  if (header === null || !/^[0-9]+$/.test(header.trim())) return undefined;
+  return Number(header.trim());
+}
 
 /** A response body kept as sent, with its headers. */
 interface RawResponse {
@@ -357,10 +375,14 @@ interface RawResponse {
  * `request_signature` and nothing else, and the result carries the signed
  * text as `signed_request`. Without it, requests are unsigned.
  *
- * Idempotent GETs that hit a transient failure (502/503/504/429)
- * are retried with exponential backoff + full jitter. Non-
- * idempotent methods (POST, PUT, DELETE) are NOT retried, replay
- * is the caller's responsibility.
+ * Idempotent GETs that hit a transient failure (a network failure,
+ * including one while the body is read, or 502/503/504/429) are retried
+ * with exponential backoff + full jitter. When the answer carries a
+ * Retry-After of whole seconds, the next try waits at least that long; a
+ * Retry-After over 60 seconds is not waited out, and the call throws that
+ * answer's error at once. Non-idempotent methods (POST, PUT, DELETE) are
+ * NOT retried, replay is the caller's responsibility. The timeout covers
+ * each answer, its body included.
  */
 export class VerdifaxClient {
   private readonly baseURL: string;
@@ -372,16 +394,35 @@ export class VerdifaxClient {
   private signingKey: KeyObject | undefined;
 
   constructor(config: ClientConfig = {}) {
-    this.baseURL = (config.baseURL ?? DEFAULT_BASE_URL).replace(/\/$/, "");
+    // An empty base URL means the default, as in the other SDKs, and every
+    // trailing slash goes, so a route never starts with two.
+    this.baseURL = (config.baseURL || DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.apiKey = config.apiKey ?? "";
-    this.timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.userAgent = config.userAgent ?? SDK_USER_AGENT;
+    // A timeout of 0 means the default, as in the Go SDK, not a call that
+    // fails at once.
+    this.timeoutMs =
+      config.timeoutMs === undefined || config.timeoutMs === 0
+        ? DEFAULT_TIMEOUT_MS
+        : config.timeoutMs;
+    // An empty user agent means the default, as in the Python and Go SDKs.
+    this.userAgent = config.userAgent || SDK_USER_AGENT;
+    if (typeof config.maxRetries === "number" && !Number.isInteger(config.maxRetries)) {
+      throw new ValidationError(
+        `verdifax: maxRetries must be a whole number (got ${config.maxRetries})`,
+      );
+    }
     this.maxRetries =
       config.maxRetries === undefined
         ? DEFAULT_MAX_RETRIES
         : Math.max(0, config.maxRetries);
-    this.retryBaseDelayMs =
+    const retryBaseDelayMs =
       config.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+    if (typeof retryBaseDelayMs !== "number" || !(retryBaseDelayMs >= 0)) {
+      throw new ValidationError(
+        "verdifax: retryBaseDelayMs must be a number of milliseconds, 0 or more",
+      );
+    }
+    this.retryBaseDelayMs = retryBaseDelayMs;
     this.signingKey =
       config.signingKey === undefined
         ? undefined
@@ -438,7 +479,7 @@ export class VerdifaxClient {
     refuseUnknownRequestFields(req);
     this.requireExecuteFields(req);
     if (req.job !== undefined && req.job !== null) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: a determinism check runs twice, so it cannot be a job step",
       );
     }
@@ -455,23 +496,28 @@ export class VerdifaxClient {
    *  signing key each row carries its own signature and nonce. A row
    *  that fails comes back in `results` with `ok: false`, so the call
    *  does not throw for it. The rows are not checked here, except a job
-   *  block, a `policy_context` and an `expected_policy_hash`, which are
-   *  refused before anything is sent: the server reports any other bad row
-   *  in that row's result.
+   *  block, a `policy_context`, an `expected_policy_hash` and a row with
+   *  both `payload` and `payload_text`, which are refused before anything
+   *  is sent: the server reports any other bad row in that row's result.
+   *  An answer that does not hold one result per row, each with `index`
+   *  equal to its place, throws {@link VerdifaxError}.
    *
    *  This is one POST and it is never retried. After a timeout the
    *  server may have run some or all of the rows. */
   async executeBatch(runs: ExecuteRequest[]): Promise<ExecuteBatchResponse> {
     this.requireAPIKey();
     if (!Array.isArray(runs) || runs.length === 0) {
-      throw new VerdifaxError("verdifax: executeBatch needs at least one run");
+      throw new ValidationError("verdifax: executeBatch needs at least one run");
     }
     if (runs.length > MAX_BATCH_ROWS) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: executeBatch accepts at most ${MAX_BATCH_ROWS} runs (got ${runs.length})`,
       );
     }
-    runs.forEach((run, i) => refuseUnknownRequestFields(run, `runs[${i}]`));
+    runs.forEach((run, i) => {
+      refuseUnknownRequestFields(run, `runs[${i}]`);
+      refuseBothPayloads(run, `runs[${i}]`);
+    });
     const sent = runs.map((run) => this.prepared(run));
     const out = await this.request<ExecuteBatchResponse>(
       "POST",
@@ -479,6 +525,21 @@ export class VerdifaxClient {
       { runs: sent },
     );
     if (!Array.isArray(out?.results)) return out;
+    // The server answers one result per row, in order, each naming its row's
+    // index. The signed text is paired with each result by position, so an
+    // answer that is short, long or out of order is refused, not paired.
+    if (out.results.length !== sent.length) {
+      throw new VerdifaxError(
+        `verdifax: the server's batch answer has ${out.results.length} results for ${sent.length} runs`,
+      );
+    }
+    out.results.forEach((row, i) => {
+      if (typeof row !== "object" || row === null || Array.isArray(row) || row.index !== i) {
+        throw new VerdifaxError(
+          `verdifax: the server's batch answer has result ${i} out of order (index ${String((row as { index?: unknown } | null)?.index)})`,
+        );
+      }
+    });
     // Each parsed row takes its signed text in place, so the answer, its
     // list and its rows keep their sealedJson.
     out.results.forEach((row, i) => {
@@ -493,15 +554,15 @@ export class VerdifaxClient {
    *  routes the call through to the canonical /execute. */
   async attest(req: AttestRequest): Promise<ExecuteResponse> {
     this.requireAPIKey();
-    refuseUnknownRequestFields(req, "attest request");
     refuseUnknownFields(req, ATTEST_FIELDS, "attest request");
+    refuseUnknownRequestFields(req, "attest request");
     if (req.payload !== undefined && req.payload_text !== undefined) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: attest accepts payload OR payload_text, not both",
       );
     }
     if (req.payload === undefined && req.payload_text === undefined) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: attest needs payload or payload_text",
       );
     }
@@ -560,7 +621,7 @@ export class VerdifaxClient {
   ): Promise<RequestKeyRegistration> {
     this.requireAPIKey();
     if (!this.signingKey) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: ${method} needs the signingKey client option`,
       );
     }
@@ -601,7 +662,7 @@ export class VerdifaxClient {
   ): Promise<RequestKeyRegistration> {
     this.requireAPIKey();
     if (!this.signingKey) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: ${method} needs the current key in the signingKey client option`,
       );
     }
@@ -717,9 +778,12 @@ export class VerdifaxClient {
   private async uploadPolicyAt(base: string, document: string): Promise<Policy> {
     this.requireAPIKey();
     if (typeof document !== "string") {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: document must be the policy's exact text, as a string",
       );
+    }
+    if (document === "") {
+      throw new ValidationError("verdifax: document is required: the server refuses an empty policy");
     }
     return this.request<Policy>("POST", base, { document });
   }
@@ -741,17 +805,17 @@ export class VerdifaxClient {
     this.requireAPIKey();
     const { inputs, document, documentHash, aiOutputDeclared } = req ?? ({} as PolicyTestRequest);
     if ((document === undefined) === (documentHash === undefined)) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: ${method} needs exactly one of document or documentHash`,
       );
     }
     if (typeof inputs !== "object" || inputs === null || Array.isArray(inputs)) {
-      throw new VerdifaxError(`verdifax: ${method} needs inputs as an object`);
+      throw new ValidationError(`verdifax: ${method} needs inputs as an object`);
     }
     const body: Record<string, unknown> = { inputs };
     if (document !== undefined) {
       if (typeof document !== "string") {
-        throw new VerdifaxError(
+        throw new ValidationError(
           "verdifax: document must be the policy's exact text, as a string",
         );
       }
@@ -761,7 +825,7 @@ export class VerdifaxClient {
       body.document_hash = documentHash;
     }
     if (aiOutputDeclared !== undefined && typeof aiOutputDeclared !== "boolean") {
-      throw new VerdifaxError("verdifax: aiOutputDeclared must be a boolean");
+      throw new ValidationError("verdifax: aiOutputDeclared must be a boolean");
     }
     if (aiOutputDeclared) {
       body.ai_output_declared = true;
@@ -829,7 +893,7 @@ export class VerdifaxClient {
   async setAccountTimeZone(timeZone: string): Promise<AccountTimeZone> {
     this.requireAPIKey();
     if (typeof timeZone !== "string" || timeZone.length > 64) {
-      throw new VerdifaxError("verdifax: timeZone must be a string of at most 64 characters");
+      throw new ValidationError("verdifax: timeZone must be a string of at most 64 characters");
     }
     return this.request<AccountTimeZone>("PUT", `${ACCOUNT_PATH}/time-zone`, { time_zone: timeZone });
   }
@@ -843,7 +907,7 @@ export class VerdifaxClient {
   ): Promise<CreatedAccountKey> {
     this.requireAPIKey();
     if (typeof name !== "string" || name.trim() === "") {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: name is required for createAccountKey",
       );
     }
@@ -881,9 +945,9 @@ export class VerdifaxClient {
 
   /** Revokes one of the account's member keys. A key in another account,
    *  or an owner key, throws {@link NotFoundError}. */
-  async revokeAccountKey(keyId: number): Promise<AccountKeyRevocation> {
+  async revokeAccountKey(keyId: number | bigint): Promise<AccountKeyRevocation> {
     this.requireAPIKey();
-    requirePositiveId(keyId, "keyId");
+    requirePathId(keyId, "keyId");
     return this.request<AccountKeyRevocation>(
       "DELETE",
       `${ACCOUNT_PATH}/keys/${keyId}`,
@@ -929,7 +993,7 @@ export class VerdifaxClient {
   /** The runs of every key in the account, paged as {@link listRuns}. */
   async listAccountRuns(params: ListRunsParams = {}): Promise<{
     runs: RunSummary[];
-    total: number;
+    total: number | null;
   }> {
     return this.listRunsAt(`${ACCOUNT_PATH}/runs`, params);
   }
@@ -1001,7 +1065,7 @@ export class VerdifaxClient {
     this.requireAPIKey();
     validateHex64(documentHash, "documentHash");
     if (!this.signingKey) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: activateAccountPolicy needs the owner key's request key in the signingKey client option, because the server refuses an unsigned account policy change",
       );
     }
@@ -1044,12 +1108,12 @@ export class VerdifaxClient {
   ): Promise<AccountSettingResult> {
     this.requireAPIKey();
     if (!Object.hasOwn(ACCOUNT_SETTING_CHANGES, setting)) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: setAccountSetting setting must be owner-replacement, verdifax-deletion, verdifax-stop or owner-reads",
       );
     }
     if (!ACCOUNT_SETTING_VALUES.has(value)) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: setAccountSetting value must be allowed or blocked",
       );
     }
@@ -1136,7 +1200,7 @@ export class VerdifaxClient {
   /** The owner key's request key, or a refusal before anything is sent. */
   private requireOwnerSigningKey(method: string): KeyObject {
     if (!this.signingKey) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: ${method} needs the owner key's request key in the signingKey client option, because the server refuses an unsigned owner change`,
       );
     }
@@ -1152,7 +1216,7 @@ export class VerdifaxClient {
     const signingKey = this.requireOwnerSigningKey(method);
     const given = options?.accountId;
     if (given !== undefined && (typeof given !== "string" || !ACCOUNT_CHAIN_ID.test(given))) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         `verdifax: ${method} accountId must be the account's label, account-N`,
       );
     }
@@ -1192,7 +1256,7 @@ export class VerdifaxClient {
     const scope = stopScopeOf(options.signoffs, options.webhooks);
     const reasonHash = stopReasonHash(options.reason);
     if (options.unsigned !== undefined && typeof options.unsigned !== "boolean") {
-      throw new VerdifaxError("verdifax: stopAccount unsigned must be true or false");
+      throw new ValidationError("verdifax: stopAccount unsigned must be true or false");
     }
     const body: Record<string, unknown> = { signoffs: scope.signoffs, webhooks: scope.webhooks };
     if (reasonHash) body.reason = options.reason;
@@ -1324,9 +1388,9 @@ export class VerdifaxClient {
 
   /** One period summary exactly as sealed, from GET /account/summaries/{id}
    *  (owner key), with its exact text in `sealedJson`. */
-  async getSummary(id: number): Promise<Sealed<PeriodSummary>> {
+  async getSummary(id: number | bigint): Promise<Sealed<PeriodSummary>> {
     this.requireAPIKey();
-    requirePositiveId(id, "id");
+    requirePathId(id, "id");
     const out = await this.request<Sealed<PeriodSummary>>("GET", `${ACCOUNT_PATH}/summaries/${id}`);
     checkSummary(out);
     return out;
@@ -1338,9 +1402,9 @@ export class VerdifaxClient {
    *  after later events reach the feed: save it beside the summary and give
    *  it to `verdifax-verify --summary-head` when the feed page you check
    *  does not end with it. */
-  async getSummaryHead(id: number): Promise<Sealed<FeedHead>> {
+  async getSummaryHead(id: number | bigint): Promise<Sealed<FeedHead>> {
     this.requireAPIKey();
-    requirePositiveId(id, "id");
+    requirePathId(id, "id");
     const out = await this.request<Sealed<FeedHead>>("GET", `${ACCOUNT_PATH}/summaries/${id}/head`);
     checkSummaryHead(out, undefined, "GET /account/summaries/{id}/head");
     return out;
@@ -1350,35 +1414,13 @@ export class VerdifaxClient {
    *  /account/summaries/{id}/report.pdf (owner key): the sealed figures
    *  printed as stated. Throws {@link VerdifaxError} when the answer is not
    *  a PDF. */
-  async downloadSummaryReport(id: number): Promise<Buffer> {
+  async downloadSummaryReport(id: number | bigint): Promise<Buffer> {
     this.requireAPIKey();
-    requirePositiveId(id, "id");
+    requirePathId(id, "id");
     const path = `${ACCOUNT_PATH}/summaries/${id}/report.pdf`;
-    const headers: Record<string, string> = { "User-Agent": this.userAgent };
-    if (this.apiKey) headers[HEADER_API_KEY] = this.apiKey;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    let resp: Response;
-    try {
-      resp = await fetch(this.baseURL + path, { method: "GET", headers, signal: controller.signal });
-    } catch (err) {
-      throw new VerdifaxError(`verdifax: HTTP transport: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      clearTimeout(timer);
-    }
-    if (!resp.ok) {
-      let message = "summary report download failed";
-      try {
-        const parsed = (await resp.json()) as { error?: unknown };
-        if (typeof parsed.error === "string" && parsed.error) message = parsed.error;
-      } catch {
-        // Not JSON: keep the generic message.
-      }
-      if (resp.status === 404) throw new NotFoundError(path, message);
-      if (resp.status === 401) throw new AuthError(resp.status, message);
-      throw new APIError(resp.status, path, message);
-    }
-    const pdf = Buffer.from(await resp.arrayBuffer());
+    // The shared request path: retried like any GET, timed to the last
+    // byte, and its errors typed like every other call's.
+    const pdf = await this.request<Buffer>("GET", path, undefined, "bytes");
     if (pdf.subarray(0, 5).toString("latin1") !== "%PDF-") {
       throw new VerdifaxError("verdifax: the summary report the server sent is not a PDF");
     }
@@ -1403,12 +1445,12 @@ export class VerdifaxClient {
     const query = new URLSearchParams({ from, to });
     if (options.target !== undefined) {
       if (!Number.isSafeInteger(options.target) || options.target < 1 || options.target > MAX_TARGET_SECONDS) {
-        throw new VerdifaxError(`verdifax: target must be a whole number of seconds from 1 to ${MAX_TARGET_SECONDS}`);
+        throw new ValidationError(`verdifax: target must be a whole number of seconds from 1 to ${MAX_TARGET_SECONDS}`);
       }
       query.set("target", String(options.target));
     }
     if (options.pack !== undefined && typeof options.pack !== "boolean") {
-      throw new VerdifaxError("verdifax: pack must be true or false");
+      throw new ValidationError("verdifax: pack must be true or false");
     }
     if (options.pack) query.set("pack", "1");
     const out = await this.request<ResponseTimesReport>("GET", `${ACCOUNT_PATH}/signoffs/response-times?${query.toString()}`);
@@ -1460,7 +1502,7 @@ export class VerdifaxClient {
       name.trim() === "" ||
       Buffer.byteLength(name.trim(), "utf8") > MAX_APPROVER_NAME_BYTES
     ) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: registerApprover needs a name of at most 200 bytes",
       );
     }
@@ -1469,12 +1511,12 @@ export class VerdifaxClient {
         ? approverKeyProof(approver)
         : { public_key: approver?.public_key, proof: approver?.proof };
     if (!approverKeyProofVerifies(body as ApproverKeyProof)) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: registerApprover needs the approver's signing key, or a public_key and proof from approverKeyProof that verify",
       );
     }
     if (this.signingKey && publicKeyOf(this.signingKey) === body.public_key) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: an approver key must not be a request key in the same account, and this is the client's signingKey",
       );
     }
@@ -1495,9 +1537,9 @@ export class VerdifaxClient {
   /** Revokes one of the account's approver keys. Its earlier sign-offs
    *  stay on the record. A key that is not an active approver in the
    *  account throws {@link NotFoundError}. */
-  async revokeApprover(approverId: number): Promise<ApproverRevocation> {
+  async revokeApprover(approverId: number | bigint): Promise<ApproverRevocation> {
     this.requireAPIKey();
-    requirePositiveId(approverId, "approverId");
+    requirePathId(approverId, "approverId");
     return this.request<ApproverRevocation>(
       "DELETE",
       `${APPROVERS_PATH}/${approverId}`,
@@ -1550,13 +1592,13 @@ export class VerdifaxClient {
     const base = signOffsBase(options, "signOff");
     const exact = signOffTargetOf(target);
     if (!SIGNOFF_DECISIONS.has(decision)) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: signOff decision must be approve or reject",
       );
     }
     const note = options?.note;
     if (note !== undefined && (typeof note !== "string" || note === "")) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: signOff note must be non-empty text when given",
       );
     }
@@ -1622,9 +1664,9 @@ export class VerdifaxClient {
    *  `run.published` event. Idempotent: a record already public is answered
    *  as it is, with `publication: null`. The service's admin key cannot
    *  publish another key's record. */
-  async publishRun(runId: number): Promise<PublicationResult> {
+  async publishRun(runId: number | bigint): Promise<PublicationResult> {
     this.requireAPIKey();
-    requirePositiveId(runId, "runId");
+    requirePathId(runId, "runId");
     return this.request<PublicationResult>(
       "POST",
       `${ACCOUNT_PATH}/runs/${runId}/publish`,
@@ -1635,9 +1677,9 @@ export class VerdifaxClient {
    *  `POST /account/runs/{id}/unpublish`; the link is kept, so a later
    *  {@link publishRun} restores it. Sealed as a `run.unpublished` event.
    *  Needs the account's owner key. */
-  async unpublishRun(runId: number): Promise<PublicationResult> {
+  async unpublishRun(runId: number | bigint): Promise<PublicationResult> {
     this.requireAPIKey();
-    requirePositiveId(runId, "runId");
+    requirePathId(runId, "runId");
     return this.request<PublicationResult>(
       "POST",
       `${ACCOUNT_PATH}/runs/${runId}/unpublish`,
@@ -1645,11 +1687,11 @@ export class VerdifaxClient {
   }
 
   async getSignOffs(
-    runId: number,
+    runId: number | bigint,
     options: AsOwnerOptions = {},
   ): Promise<SealedList<SignOffRecord>> {
     this.requireAPIKey();
-    requirePositiveId(runId, "runId");
+    requirePathId(runId, "runId");
     const base = asOwnerOf(options, "getSignOffs")
       ? `${ACCOUNT_PATH}/runs`
       : "/runs";
@@ -1702,13 +1744,17 @@ export class VerdifaxClient {
       "GET",
       read.path,
       undefined,
-      false,
+      "json",
       read.timeoutMs,
     );
-    // The page keeps its exact text; an absent list reads as empty, and
-    // anything else is left for the follower to refuse.
-    if (out && (out.events === undefined || out.events === null)) {
-      out.events = parseSealed<SealedList<SignalEvent>>("[]");
+    // The server always sends an events list, empty or not, so a page
+    // without one is malformed, as the Python SDK reads it. A head, when
+    // there is one, gets the same checks as the Python SDK's feed_head.
+    if (typeof out !== "object" || out === null || !Array.isArray(out.events)) {
+      throw new VerdifaxError(`verdifax: ${read.path.split("?")[0]} returned no events list`);
+    }
+    if (out.head !== undefined && out.head !== null) {
+      checkSummaryHead(out.head, undefined, read.path.split("?")[0]!);
     }
     return out;
   }
@@ -1757,9 +1803,9 @@ export class VerdifaxClient {
 
   /** Revokes one of the account's feed keys. An id that is not a feed key
    *  of the account throws {@link NotFoundError}. */
-  async revokeFeedKey(id: number): Promise<FeedKeyRevocation> {
+  async revokeFeedKey(id: number | bigint): Promise<FeedKeyRevocation> {
     this.requireAPIKey();
-    requirePositiveId(id, "id");
+    requirePathId(id, "id");
     return this.request<FeedKeyRevocation>("DELETE", `${FEED_KEYS_PATH}/${id}`);
   }
 
@@ -1833,11 +1879,11 @@ export class VerdifaxClient {
   /** A webhook's newest deliveries first, up to `limit` (1 to 500; the
    *  server's default is 50). */
   async listWebhookDeliveries(
-    id: number,
+    id: number | bigint,
     options: ListWebhookDeliveriesOptions = {},
   ): Promise<WebhookDeliveryList> {
     this.requireAPIKey();
-    requirePositiveId(id, "id");
+    requirePathId(id, "id");
     const out = await this.request<WebhookDeliveryList>(
       "GET",
       deliveriesPath(id, options),
@@ -1847,28 +1893,30 @@ export class VerdifaxClient {
 
   // ── Runs ──────────────────────────────────────────────────────
 
-  async getRun(runId: number): Promise<Run> {
+  async getRun(runId: number | bigint): Promise<Run> {
     this.requireAPIKey();
-    if (runId <= 0) throw new VerdifaxError("verdifax: runId must be > 0");
+    requirePathId(runId, "runId");
     return this.request<Run>("GET", `/runs/${runId}`);
   }
 
-  async verifyRun(runId: number): Promise<VerifyResponse> {
+  async verifyRun(runId: number | bigint): Promise<VerifyResponse> {
     this.requireAPIKey();
-    if (runId <= 0) throw new VerdifaxError("verdifax: runId must be > 0");
+    requirePathId(runId, "runId");
     return this.request<VerifyResponse>("GET", `/runs/${runId}/verify`);
   }
 
+  /** A page of this key's runs. `total` counts every match, and is null
+   *  when the answer carries none. */
   async listRuns(params: ListRunsParams = {}): Promise<{
     runs: RunSummary[];
-    total: number;
+    total: number | null;
   }> {
     return this.listRunsAt("/runs", params);
   }
 
   private async listRunsAt(base: string, params: ListRunsParams): Promise<{
     runs: RunSummary[];
-    total: number;
+    total: number | null;
   }> {
     this.requireAPIKey();
     const q = new URLSearchParams();
@@ -1884,9 +1932,9 @@ export class VerdifaxClient {
     const out = await this.request<{
       ok: boolean;
       runs: RunSummary[];
-      total: number;
+      total?: number;
     }>("GET", path);
-    return { runs: out.runs ?? parseSealed("[]"), total: out.total ?? 0 };
+    return { runs: out.runs ?? parseSealed("[]"), total: out.total ?? null };
   }
 
   /** Searches this key's runs. `manifest_hash` matches a prefix. A
@@ -1894,7 +1942,7 @@ export class VerdifaxClient {
    *  `lenient` is set, which asks the server to leave it out instead. */
   async searchRuns(params: SearchRunsParams = {}): Promise<{
     runs: RunSummary[];
-    total: number;
+    total: number | null;
   }> {
     this.requireAPIKey();
     const q = new URLSearchParams();
@@ -1921,9 +1969,9 @@ export class VerdifaxClient {
     const out = await this.request<{
       ok: boolean;
       runs: RunSummary[];
-      total: number;
+      total?: number;
     }>("GET", path);
-    return { runs: out.runs ?? parseSealed("[]"), total: out.total ?? 0 };
+    return { runs: out.runs ?? parseSealed("[]"), total: out.total ?? null };
   }
 
   /** Lists what the server holds for this key in a period, failures
@@ -1955,14 +2003,20 @@ export class VerdifaxClient {
     const { text, headers } = await this.requestRaw(
       this.exportPath(base, params, "csv"),
     );
-    const total = Number.parseInt(headers.get(HEADER_EXPORT_TOTAL) ?? "", 10);
+    // The JSON method that pages through the same runs: exportAccountRuns
+    // for the account's CSV, exportRuns for the key's.
+    const jsonMethod = base.startsWith(ACCOUNT_PATH) ? "exportAccountRuns" : "exportRuns";
+    // The total is decimal digits and nothing else, as the other SDKs read
+    // it: "12abc", "1.5" or "-5" is not a count of rows.
+    const totalText = headers.get(HEADER_EXPORT_TOTAL) ?? "";
+    const total = /^[0-9]+$/.test(totalText) ? Number(totalText) : Number.NaN;
     const truncated = headers.get(HEADER_EXPORT_TRUNCATED);
     if (
       !Number.isSafeInteger(total) ||
       (truncated !== "true" && truncated !== "false")
     ) {
       throw new VerdifaxError(
-        `verdifax: the server did not report ${HEADER_EXPORT_TOTAL} and ${HEADER_EXPORT_TRUNCATED}, so this CSV may be cut off; use exportRuns instead`,
+        `verdifax: the server did not report ${HEADER_EXPORT_TOTAL} and ${HEADER_EXPORT_TRUNCATED}, so this CSV may be cut off; use ${jsonMethod} instead`,
       );
     }
     return { csv: text, total, truncated: truncated === "true" };
@@ -2002,11 +2056,9 @@ export class VerdifaxClient {
     );
   }
 
-  async getAttestation(attestationId: number): Promise<Record<string, unknown>> {
+  async getAttestation(attestationId: number | bigint): Promise<Record<string, unknown>> {
     this.requireAPIKey();
-    if (attestationId <= 0) {
-      throw new VerdifaxError("verdifax: attestationId must be > 0");
-    }
+    requirePathId(attestationId, "attestationId");
     return this.request<Record<string, unknown>>(
       "GET",
       `/attestations/${attestationId}`,
@@ -2048,39 +2100,43 @@ export class VerdifaxClient {
   /** A failed run's sealed failure receipt, in the form `verdifax-verify`
    *  reads. A run that failed before failure receipts were sealed has none
    *  and throws {@link NotFoundError}. */
-  async getFailureReceipt(runId: number): Promise<Record<string, unknown>> {
+  async getFailureReceipt(runId: number | bigint): Promise<Record<string, unknown>> {
     this.requireAPIKey();
-    requirePositiveId(runId, "runId");
+    requirePathId(runId, "runId");
     return this.getRunArtifact(runId, "failure-receipt");
   }
 
   /** The audit report for a run, as JSON. */
-  async getRunReport(runId: number): Promise<Record<string, unknown>> {
+  async getRunReport(runId: number | bigint): Promise<Record<string, unknown>> {
     const out = await this.getRunArtifact(runId, "report");
-    return out.report as Record<string, unknown>;
+    const report = (out as { report?: unknown } | undefined)?.report;
+    if (typeof report !== "object" || report === null || Array.isArray(report)) {
+      throw new VerdifaxError("verdifax: the server's run report answer has no report object");
+    }
+    return report as Record<string, unknown>;
   }
 
   /** The run's sealed audit bundle as the exact JSON text the server
    *  sent, to save and check with `verdifax-verify`. It is not parsed:
    *  JSON.parse would round a number above 2^53 and the recomputed hash
    *  would stop matching. */
-  async getRunArtifacts(runId: number): Promise<string> {
+  async getRunArtifacts(runId: number | bigint): Promise<string> {
     this.requireAPIKey();
-    if (runId <= 0) throw new VerdifaxError("verdifax: runId must be > 0");
+    requirePathId(runId, "runId");
     return (await this.requestRaw(`/runs/${runId}/artifacts`)).text;
   }
 
   /** The public audit bundle of a record published by run id, as the
    *  exact JSON text the server sent. Needs no API key. */
-  async getPublicBundle(runId: number): Promise<string> {
-    if (runId <= 0) throw new VerdifaxError("verdifax: runId must be > 0");
+  async getPublicBundle(runId: number | bigint): Promise<string> {
+    requirePathId(runId, "runId");
     return (await this.requestRaw(`/runs/${runId}/bundle.json`)).text;
   }
 
   /** The public audit bundle a share token points to, as the exact JSON
    *  text the server sent. Needs no API key. */
   async getPublicBundleByToken(token: string): Promise<string> {
-    if (!token) throw new VerdifaxError("verdifax: token is required");
+    requireToken(token);
     const path = `/public/runs/${encodeURIComponent(token)}/bundle.json`;
     return (await this.requestRaw(path)).text;
   }
@@ -2090,7 +2146,7 @@ export class VerdifaxClient {
    *  sent: the same document the key holder reads from the run's receipt
    *  route. Needs no API key. */
   async getPublicReceiptByToken(token: string): Promise<string> {
-    if (!token) throw new VerdifaxError("verdifax: token is required");
+    requireToken(token);
     const path = `/public/runs/${encodeURIComponent(token)}/receipt.json`;
     return (await this.requestRaw(path)).text;
   }
@@ -2099,7 +2155,7 @@ export class VerdifaxClient {
    *  force, and for a step of a job the job's decision on its final step.
    *  Needs no API key. */
   async getPublicSignOffByToken(token: string): Promise<PublicSignOffAnswer> {
-    if (!token) throw new VerdifaxError("verdifax: token is required");
+    requireToken(token);
     return this.request<PublicSignOffAnswer>(
       "GET",
       `/public/runs/${encodeURIComponent(token)}/signoff.json`,
@@ -2108,17 +2164,17 @@ export class VerdifaxClient {
 
   /** {@link getPublicSignOffByToken} for a run made public before share
    *  tokens, by its number. Needs no API key. */
-  async getPublicSignOff(runId: number): Promise<PublicSignOffAnswer> {
-    if (runId <= 0) throw new VerdifaxError("verdifax: runId must be > 0");
+  async getPublicSignOff(runId: number | bigint): Promise<PublicSignOffAnswer> {
+    requirePathId(runId, "runId");
     return this.request<PublicSignOffAnswer>("GET", `/runs/${runId}/signoff.json`);
   }
 
   private async getRunArtifact(
-    runId: number,
+    runId: number | bigint,
     suffix: string,
   ): Promise<Record<string, unknown>> {
     this.requireAPIKey();
-    if (runId <= 0) throw new VerdifaxError("verdifax: runId must be > 0");
+    requirePathId(runId, "runId");
     return this.request<Record<string, unknown>>(
       "GET",
       `/runs/${runId}/${suffix}`,
@@ -2135,12 +2191,12 @@ export class VerdifaxClient {
    *  seals; other text throws an APIError (422). Verdifax stores only the
    *  hash. */
   async downloadAuditPDF(
-    runId: number,
+    runId: number | bigint,
     format: PDFFormat = "comprehensive",
     options: AuditPDFOptions = {},
   ): Promise<Buffer> {
     this.requireAPIKey();
-    if (runId <= 0) throw new VerdifaxError("verdifax: runId must be > 0");
+    requirePathId(runId, "runId");
     return this.fetchAuditPDF(`/runs/${runId}/report.pdf`, format, options);
   }
 
@@ -2151,7 +2207,7 @@ export class VerdifaxClient {
     format: PDFFormat = "comprehensive",
     options: AuditPDFOptions = {},
   ): Promise<Buffer> {
-    if (!token) throw new VerdifaxError("verdifax: token is required");
+    requireToken(token);
     return this.fetchAuditPDF(
       `/public/runs/${encodeURIComponent(token)}/report.pdf`,
       format,
@@ -2166,60 +2222,34 @@ export class VerdifaxClient {
   ): Promise<Buffer> {
     const answer = options.aiOutputText;
     if (answer !== undefined && (typeof answer !== "string" || answer === "")) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: aiOutputText must be the AI's exact answer, a non-empty string",
       );
     }
-    const headers: Record<string, string> = { "User-Agent": this.userAgent };
-    if (this.apiKey) headers[HEADER_API_KEY] = this.apiKey;
     let path = base;
-    let body: string | undefined;
+    let body: { format: PDFFormat; fallback?: string; ai_output_text: string } | undefined;
     const fallback = options.fallback;
     if (answer === undefined) {
       const query = new URLSearchParams({ format });
       if (fallback !== undefined) query.set("fallback", fallback);
       path += `?${query.toString()}`;
     } else {
-      headers["Content-Type"] = "application/json";
-      body = JSON.stringify(
+      body =
         fallback === undefined
           ? { format, ai_output_text: answer }
-          : { format, fallback, ai_output_text: answer },
-      );
+          : { format, fallback, ai_output_text: answer };
     }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    let resp: Response;
-    try {
-      resp = await fetch(this.baseURL + path, {
-        method: answer === undefined ? "GET" : "POST",
-        headers,
-        body,
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-    if (!resp.ok) {
-      let message = "audit PDF download failed";
-      try {
-        const parsed = (await resp.json()) as { error?: unknown };
-        if (typeof parsed.error === "string" && parsed.error) message = parsed.error;
-      } catch {
-        // Not JSON: keep the generic message.
-      }
-      throw new APIError(resp.status, path, message);
-    }
-    const buf = await resp.arrayBuffer();
-    return Buffer.from(buf);
+    // The shared request path: a GET is retried, the timeout covers the
+    // body, and a 401 or 404 is typed like every other call's. The POST
+    // that carries the answer is never retried.
+    return this.request<Buffer>(answer === undefined ? "GET" : "POST", path, body, "bytes");
   }
 
   // ── CRES, deletion receipts (auth) ──────────────────────────
 
-  async listDeletionReceipts(runId: number): Promise<DeletionReceipt[]> {
+  async listDeletionReceipts(runId: number | bigint): Promise<DeletionReceipt[]> {
     this.requireAPIKey();
-    if (runId <= 0) throw new VerdifaxError("verdifax: runId must be > 0");
+    requirePathId(runId, "runId");
     const out = await this.request<{
       ok: boolean;
       run_id: number;
@@ -2231,18 +2261,20 @@ export class VerdifaxClient {
 
   async adminErase(req: AdminEraseRequest): Promise<DeletionReceipt> {
     this.requireAPIKey();
-    if (!req.run_id || req.run_id <= 0) {
-      throw new VerdifaxError("verdifax: run_id must be > 0");
-    }
+    requirePositiveId(req.run_id, "run_id");
     if (!req.field_path) {
-      throw new VerdifaxError("verdifax: field_path is required");
+      throw new ValidationError("verdifax: field_path is required");
     }
     validateHex64(req.ciphertext_hash, "ciphertext_hash");
     const out = await this.request<{
       ok: boolean;
       deletion_receipt: DeletionReceipt;
     }>("POST", "/admin/erase", req);
-    return out.deletion_receipt;
+    const receipt = (out as { deletion_receipt?: unknown } | undefined)?.deletion_receipt;
+    if (typeof receipt !== "object" || receipt === null || Array.isArray(receipt)) {
+      throw new VerdifaxError("verdifax: the server's erase answer has no deletion_receipt object");
+    }
+    return receipt as DeletionReceipt;
   }
 
   // ── DCAE stateless verification (anonymous) ──────────────────
@@ -2262,7 +2294,7 @@ export class VerdifaxClient {
   ): Promise<AdminCreateKeyResponse> {
     this.requireAPIKey();
     if (!name) {
-      throw new VerdifaxError("verdifax: name is required for adminCreateKey");
+      throw new ValidationError("verdifax: name is required for adminCreateKey");
     }
     const body: { name: string; account_id?: number } = { name };
     if (options.accountId !== undefined) {
@@ -2281,7 +2313,7 @@ export class VerdifaxClient {
   ): Promise<AdminCreateAccountResponse> {
     this.requireAPIKey();
     if (typeof name !== "string" || name.trim() === "") {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: name is required for adminCreateAccount",
       );
     }
@@ -2314,9 +2346,9 @@ export class VerdifaxClient {
    *  made when the owner opens the link, so Verdifax never sees it. The
    *  server refuses it with an HTTP 409 while the owner blocks owner-key
    *  replacement, or when no address is on file. */
-  async adminReplaceOwnerKey(accountId: number): Promise<OwnerKeyReplacement> {
+  async adminReplaceOwnerKey(accountId: number | bigint): Promise<OwnerKeyReplacement> {
     this.requireAPIKey();
-    requirePositiveId(accountId, "accountId");
+    requirePathId(accountId, "accountId");
     return this.request<OwnerKeyReplacement>(
       "POST",
       `/admin/accounts/${accountId}/owner-key/replace`,
@@ -2329,9 +2361,9 @@ export class VerdifaxClient {
    *  blocks Verdifax stops. The record returned must seal the action, scope
    *  and reason hash sent, decided by verdifax_admin, or this throws
    *  {@link VerdifaxError}. */
-  async adminStopAccount(accountId: number, options: AdminStopAccountOptions = {}): Promise<AccountStopResult> {
+  async adminStopAccount(accountId: number | bigint, options: AdminStopAccountOptions = {}): Promise<AccountStopResult> {
     this.requireAPIKey();
-    requirePositiveId(accountId, "accountId");
+    requirePathId(accountId, "accountId");
     const scope = stopScopeOf(options.signoffs, options.webhooks);
     const reasonHash = stopReasonHash(options.reason);
     const body: Record<string, unknown> = { signoffs: scope.signoffs, webhooks: scope.webhooks };
@@ -2347,9 +2379,9 @@ export class VerdifaxClient {
   /** Lifts Verdifax's own stop with POST /admin/accounts/{id}/resume. It
    *  never lifts the owner's. `liftsSequence`, when given, must name the
    *  stop that stands. */
-  async adminResumeAccount(accountId: number, options: AdminResumeAccountOptions = {}): Promise<AccountStopResult> {
+  async adminResumeAccount(accountId: number | bigint, options: AdminResumeAccountOptions = {}): Promise<AccountStopResult> {
     this.requireAPIKey();
-    requirePositiveId(accountId, "accountId");
+    requirePathId(accountId, "accountId");
     const reasonHash = stopReasonHash(options.reason);
     const body: Record<string, unknown> = {};
     if (options.liftsSequence !== undefined) {
@@ -2369,9 +2401,9 @@ export class VerdifaxClient {
    *  the feed of the record's account. The server refuses it with an HTTP
    *  409 while the account's owner blocks Verdifax deletion, and for a
    *  public record until it is withdrawn. */
-  async adminDeleteRun(runId: number): Promise<RunDeletionResult> {
+  async adminDeleteRun(runId: number | bigint): Promise<RunDeletionResult> {
     this.requireAPIKey();
-    requirePositiveId(runId, "runId");
+    requirePathId(runId, "runId");
     return this.request<RunDeletionResult>(
       "POST",
       `/admin/runs/${runId}/delete`,
@@ -2387,22 +2419,18 @@ export class VerdifaxClient {
     return out.keys ?? parseSealed("[]");
   }
 
-  async adminRevokeKey(keyId: number): Promise<void> {
+  async adminRevokeKey(keyId: number | bigint): Promise<void> {
     this.requireAPIKey();
-    if (keyId <= 0) {
-      throw new VerdifaxError("verdifax: keyId must be > 0");
-    }
+    requirePathId(keyId, "keyId");
     await this.request<void>("DELETE", `/admin/keys/${keyId}`);
   }
 
   /** Clears the request key on an API key whose holder lost it, after a
    *  manual check. It is the one way to clear a key without that key. The
    *  id can be any API key, so this client keeps its own signing key. */
-  async adminClearRequestKey(keyId: number): Promise<void> {
+  async adminClearRequestKey(keyId: number | bigint): Promise<void> {
     this.requireAPIKey();
-    if (keyId <= 0) {
-      throw new VerdifaxError("verdifax: keyId must be > 0");
-    }
+    requirePathId(keyId, "keyId");
     await this.request<void>("DELETE", `/admin/keys/${keyId}/request-key`);
   }
 
@@ -2457,9 +2485,14 @@ export class VerdifaxClient {
     expected_policy_hash?: Hex64;
   }): Promise<ExecuteResponse> {
     if (!args.response) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: response is required for attestation",
       );
+    }
+    // govern sends the answer for review, so only true or false decides it:
+    // the string "false" is truthy and would send it.
+    if (args.govern !== undefined && typeof args.govern !== "boolean") {
+      throw new ValidationError("verdifax: govern must be true or false");
     }
     return this.attest({
       payload_text: formatProviderPayload(
@@ -2487,7 +2520,7 @@ export class VerdifaxClient {
     method: string,
     path: string,
     body?: unknown,
-    rawText = false,
+    mode: ResponseMode = "json",
     timeoutMs = this.timeoutMs,
   ): Promise<T> {
     const url = this.baseURL + path;
@@ -2502,18 +2535,25 @@ export class VerdifaxClient {
     const maxAttempts = isRetryable ? this.maxRetries + 1 : 1;
 
     let lastErr: unknown;
+    let retryAfterMs = 0;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (attempt > 0) {
         // Exponential backoff with full jitter:
         //   sleep = rand(0, baseDelay * 2^(attempt-1))
+        // and never sooner than the Retry-After the last answer named.
         const max = this.retryBaseDelayMs * Math.pow(2, attempt - 1);
-        const sleep = Math.floor(Math.random() * (max + 1));
+        const sleep = Math.max(Math.floor(Math.random() * (max + 1)), retryAfterMs);
+        retryAfterMs = 0;
         await new Promise((r) => setTimeout(r, sleep));
       }
 
+      // The timeout covers the whole answer, its body included, so a body
+      // that stalls after the headers cannot hold the call open.
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       let resp: Response;
+      let text: string;
+      let bytes: Buffer | undefined;
       try {
         resp = await fetch(url, {
           method,
@@ -2521,7 +2561,15 @@ export class VerdifaxClient {
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: controller.signal,
         });
+        if (mode === "bytes" && resp.ok) {
+          bytes = Buffer.from(await resp.arrayBuffer());
+          text = "";
+        } else {
+          text = await resp.text();
+        }
       } catch (err) {
+        // A failure while connecting or while reading the body is the same
+        // transport error, and a GET tries again.
         lastErr = err;
         if (!isRetryable || attempt === maxAttempts - 1) {
           throw new VerdifaxError(
@@ -2535,39 +2583,61 @@ export class VerdifaxClient {
         clearTimeout(timer);
       }
 
-      const text = await resp.text();
       if (!resp.ok) {
         if (isRetryable && RETRYABLE_STATUSES.has(resp.status) && attempt < maxAttempts - 1) {
-          continue;
+          const wait = retryAfterSeconds(resp.headers.get("Retry-After"));
+          // A Retry-After longer than MAX_RETRY_AFTER_SECONDS (a daily quota,
+          // for one) is not waited out: the caller gets the answer now.
+          if (wait === undefined || wait <= MAX_RETRY_AFTER_SECONDS) {
+            retryAfterMs = (wait ?? 0) * 1000;
+            continue;
+          }
         }
         let errMessage = text.trim();
         let recordHash: string | undefined;
         let aivpTraceText: string | undefined;
+        let errorStage: string | undefined;
+        let responseBody: Record<string, unknown> | undefined;
         try {
           const env = JSON.parse(text) as {
-            error?: string;
+            error?: unknown;
+            message?: unknown;
+            detail?: unknown;
             record_hash?: unknown;
             aivp_trace_text?: unknown;
+            error_stage?: unknown;
           };
-          if (env.error) errMessage = env.error;
+          if (typeof env === "object" && env !== null && !Array.isArray(env)) {
+            responseBody = env as Record<string, unknown>;
+          }
+          // The message is the body's error, then its message, then its
+          // detail, as in the Python SDK; otherwise the raw body.
+          const named = [env.error, env.message, env.detail].find(
+            (value) => typeof value === "string" && value !== "",
+          );
+          if (typeof named === "string") errMessage = named;
           if (typeof env.record_hash === "string" && env.record_hash) {
             recordHash = env.record_hash;
           }
           if (typeof env.aivp_trace_text === "string" && env.aivp_trace_text) {
             aivpTraceText = env.aivp_trace_text;
           }
+          if (typeof env.error_stage === "string" && env.error_stage) {
+            errorStage = env.error_stage;
+          }
         } catch {
           /* fall through to raw text */
         }
+        if (errMessage === "" && mode === "bytes") errMessage = "download failed";
         const refusal = signOffRefusalOf(resp.status, path, text);
         if (refusal !== undefined) {
-          throw new SignOffRefusedError(resp.status, path, errMessage, refusal, recordHash);
+          throw new SignOffRefusedError(resp.status, path, errMessage, refusal, recordHash, responseBody);
         }
         switch (resp.status) {
           case 401:
-            throw new AuthError(resp.status, errMessage);
+            throw new AuthError(resp.status, errMessage, responseBody);
           case 404:
-            throw new NotFoundError(path, errMessage);
+            throw new NotFoundError(path, errMessage, responseBody);
           default:
             throw new APIError(
               resp.status,
@@ -2576,11 +2646,22 @@ export class VerdifaxClient {
               recordHash,
               (body as Partial<SignedRequestBody> | undefined)?.signed_request,
               aivpTraceText,
+              errorStage,
+              responseBody,
             );
         }
       }
 
-      if (rawText) return { text, headers: resp.headers } as T;
+      if (mode === "bytes") return bytes as T;
+      if (mode === "raw") return { text, headers: resp.headers } as T;
+      if (text.trim().length === 0 && method !== "HEAD" && method !== "OPTIONS" && resp.status !== 204) {
+        // Every JSON route answers a JSON body, so an empty one is an
+        // answer that cannot be read, as the Go SDK reports it.
+        throw new VerdifaxError(
+          `verdifax: the answer to ${method} ${path} could not be read: HTTP ${resp.status} with an empty body`,
+        );
+      }
+      // A HEAD or OPTIONS answer, or a 204, has no body by definition.
       if (text.length === 0) return undefined as T;
       try {
         // Every object and list keeps the exact text the server sent, in
@@ -2606,7 +2687,7 @@ export class VerdifaxClient {
 
   /** A GET whose body is kept as sent, retried like any other GET. */
   private requestRaw(path: string): Promise<RawResponse> {
-    return this.request<RawResponse>("GET", path, undefined, true);
+    return this.request<RawResponse>("GET", path, undefined, "raw");
   }
 
   private requireAPIKey(): void {
@@ -2616,12 +2697,13 @@ export class VerdifaxClient {
   private requireExecuteFields(req: ExecuteRequest): void {
     this.requireAPIKey();
     if (!req.payload && !req.payload_text) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: ExecuteRequest needs payload or payload_text",
       );
     }
+    refuseBothPayloads(req, "ExecuteRequest");
     if (!req.program_id || !req.route_id || !req.registry_record_hash) {
-      throw new VerdifaxError(
+      throw new ValidationError(
         "verdifax: program_id, route_id, and registry_record_hash are required",
       );
     }
@@ -2634,9 +2716,23 @@ export class VerdifaxClient {
   /** The body to send, on a copy: the request with its derived flags or,
    *  with a signing key, the signed text with a fresh signature and nonce. */
   private prepared(req: ExecuteRequest): ExecuteRequest | SignedRequestBody {
+    // A batch row is signed as given, so a row missing a field is sent
+    // for the server to report in that row's result; execute and
+    // verifyDeterminism check program_id before they get here.
     return this.signingKey
-      ? signRequestV2(this.signingKey, req)
+      ? signRequestV2Body(this.signingKey, req)
       : withExecuteFlags(req);
+  }
+}
+
+/** Refuses a request that carries both payload and payload_text: the server
+ *  would use payload_text and drop payload, so one of them would not be the
+ *  run the caller meant. attest refuses the same. */
+function refuseBothPayloads(req: ExecuteRequest, label: string): void {
+  if (req.payload && req.payload_text) {
+    throw new ValidationError(
+      `verdifax: ${label} carries both payload and payload_text; send one`,
+    );
   }
 }
 
@@ -2644,10 +2740,23 @@ const PERIOD_SUMMARY_FORM = "verdifax.period-summary.v1";
 const RESPONSE_TIMES_FORM = "verdifax.response-times.v1";
 const MAX_TARGET_SECONDS = 366 * 24 * 3600;
 
+/** A share token as a path segment: a non-empty string that is not "." or
+ *  "..", which URL parsing would turn into a step up the path. The token
+ *  is also escaped where it is used, so a slash in it stays inside the
+ *  segment. */
+function requireToken(token: unknown): void {
+  if (typeof token !== "string" || token === "") {
+    throw new ValidationError("verdifax: token is required");
+  }
+  if (token === "." || token === "..") {
+    throw new ValidationError("verdifax: token cannot be . or ..");
+  }
+}
+
 /** A non-empty string argument, or a refusal before sending. */
 function requireText(value: unknown, name: string): void {
   if (typeof value !== "string" || value === "") {
-    throw new VerdifaxError(`verdifax: ${name} must be a non-empty string, an RFC 3339 time`);
+    throw new ValidationError(`verdifax: ${name} must be a non-empty string, an RFC 3339 time`);
   }
 }
 
@@ -2666,7 +2775,7 @@ function checkSummaryHead(head: unknown, summary: PeriodSummary | undefined, sou
   const hex = (v: unknown): boolean => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
   if (
     typeof h !== "object" || h === null || Array.isArray(h) || h.format !== "verdifax.feed-head.v1" ||
-    typeof h.account !== "string" || !/^account-[0-9]+$/.test(h.account) ||
+    typeof h.account !== "string" || !/^account-[1-9][0-9]*$/.test(h.account) ||
     !Number.isSafeInteger(h.sequence) || (h.sequence as number) <= 0 ||
     !hex(h.head_hash) || !hex(h.head_statement_hash) || typeof h.stated_at !== "string" || h.stated_at === "" ||
     (h.anchor !== undefined && h.anchor !== null && (typeof h.anchor !== "object" || Array.isArray(h.anchor)))
@@ -2799,15 +2908,15 @@ function signOffsBase(options: AsOwnerOptions, method: string): string {
  *  refusal naming what is wrong. */
 function signOffTargetOf(target: SignOffTarget): SignOffTarget {
   if (typeof target !== "object" || target === null || Array.isArray(target)) {
-    throw new VerdifaxError("verdifax: signOff needs a target object");
+    throw new ValidationError("verdifax: signOff needs a target object");
   }
   for (const name of Object.keys(target)) {
     if (!["kind", "run_id", "digest", "job_id"].includes(name)) {
-      throw new VerdifaxError(`verdifax: signOff target has an unknown field: ${name}`);
+      throw new ValidationError(`verdifax: signOff target has an unknown field: ${name}`);
     }
   }
   if (!SIGNOFF_TARGET_KINDS.has(target.kind)) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: signOff target kind must be record, receipt or job",
     );
   }
@@ -2823,7 +2932,7 @@ function signOffTargetOf(target: SignOffTarget): SignOffTarget {
     };
   }
   if (target.job_id !== undefined) {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: signOff target job_id is for a job target only",
     );
   }

@@ -129,13 +129,16 @@ test("non-ASCII text hashes its UTF-8 bytes", async () => {
   assert.ok(verifies(seen[0].body));
 });
 
-test("non-empty payload_text wins over payload, and an empty one does not", async () => {
+test("payload_text with payload is refused before sending (E-mpar-11), and an empty payload_text does not count", async () => {
   const seen = await withServer({ signingKey: SEED }, async (c) => {
-    await c.execute({ payload_text: "text", payload: "aGVsbG8=", ...INPUTS });
+    await assert.rejects(
+      c.execute({ payload_text: "text", payload: "aGVsbG8=", ...INPUTS }),
+      /both payload and payload_text/,
+    );
     await c.execute({ payload_text: "", payload: "aGVsbG8=", ...INPUTS });
   });
+  assert.equal(seen.length, 1);
   assert.ok(verifies(seen[0].body));
-  assert.ok(verifies(seen[1].body));
 });
 
 test("the nonce differs between calls", async () => {

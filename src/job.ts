@@ -3,7 +3,7 @@
  * to record hashes, so a later step can name the steps it follows.
  */
 
-import { APIError, VerdifaxError } from "./errors.js";
+import { APIError, ValidationError, VerdifaxError } from "./errors.js";
 import { refuseUnknownFields } from "./helpers.js";
 import type {
   AttestRequest,
@@ -40,9 +40,12 @@ const STEP_OPTIONS: Record<keyof JobStepOptions, true> = {
  *
  *  Every step goes through `attest`, so it signs when the client signs. A
  *  refused or halted step stays in the map and a later step can name it.
- *  A step that sealed nothing, for example a timeout or a 409, is not in the
- *  map and does not move the default `after`, so it can run again under the
- *  same id. An empty `after` starts another root step.
+ *  A step whose run failed (a 422 that carries no stored deny, halt or
+ *  attestation-gap receipt, whatever stage it names) is not recorded: the
+ *  server gives the step back, so send it again under the same step id. A step that sealed nothing, for example a
+ *  timeout or a 409, is not in the map and does not move the default
+ *  `after`, so it can run again under the same id. An empty `after` starts
+ *  another root step.
  *
  *  `signedRequests` holds the payloads of signed steps, so it is a private
  *  field: logging a job prints the hashes and not that text.
@@ -79,12 +82,18 @@ export class VerdifaxJob {
 
   /** Runs one step and records its hash and signed text. A refused or halted
    *  step records both from the error, then throws the same error `attest`
-   *  throws. */
+   *  throws. A step whose run failed (a 422 that carries no stored deny,
+   *  halt or attestation-gap receipt, whatever stage it names) is not
+   *  recorded: the server gives the step back, so send it again under the
+   *  same step id. */
   async step(
     stepId: string,
     options: JobStepOptions,
   ): Promise<ExecuteResponse> {
     validateJobName(stepId, "step_id");
+    if (typeof options !== "object" || options === null || Array.isArray(options)) {
+      throw new ValidationError("verdifax: step options must be an object with the run request");
+    }
     refuseUnknownFields(options, STEP_OPTIONS, "step options");
     const { after, external_previous, final, ...attest } = options;
     const job = {
@@ -98,7 +107,19 @@ export class VerdifaxJob {
     try {
       result = await this.client.attest({ ...attest, job });
     } catch (err) {
-      if (err instanceof APIError && err.recordHash) {
+      // The server puts a stored deny, halt or attestation-gap receipt in
+      // the job as the step: the body holds the receipt and a run_id above
+      // 0. A receipt with no stored run (run_id 0 or missing, when the server
+      // could not store it) and any other error, a failed run at any stage
+      // included, leave the step free, and the server gives it back.
+      const runId = err instanceof APIError ? err.responseBody?.run_id : undefined;
+      if (
+        err instanceof APIError &&
+        err.recordHash &&
+        typeof runId === "number" &&
+        runId > 0 &&
+        err.sealedReceipt !== undefined
+      ) {
         this.record(stepId, err.recordHash, err.signedRequest);
       }
       throw err;
@@ -125,12 +146,12 @@ export class VerdifaxJob {
         : [this.hashes.get(this.lastStepId)!];
     }
     if (!Array.isArray(after)) {
-      throw new VerdifaxError("verdifax: after must be a list of step ids");
+      throw new ValidationError("verdifax: after must be a list of step ids");
     }
     return after.map((stepId) => {
       const hash = this.hashes.get(stepId);
       if (hash === undefined) {
-        throw new VerdifaxError(
+        throw new ValidationError(
           `verdifax: after names ${String(stepId)}, which is not a step in job ${this.jobId}`,
         );
       }

@@ -8,7 +8,7 @@
  * stays the check of the history and the records.
  */
 
-import { VerdifaxError } from "./errors.js";
+import { ValidationError, VerdifaxError } from "./errors.js";
 import type { RuleInForceDecision } from "./types.js";
 
 const ACTIVATION_FORM = "verdifax.policy.activation.v1";
@@ -84,7 +84,7 @@ function parse(value: unknown, what: string): unknown {
   try {
     return JSON.parse(value);
   } catch {
-    throw new VerdifaxError(`verdifax: ${what} is not JSON`);
+    throw new ValidationError(`verdifax: ${what} is not JSON`);
   }
 }
 
@@ -92,7 +92,7 @@ function changesOf(history: unknown): Obj[] {
   if (history === undefined || history === null) return [];
   const list = parse(history, "policyHistory");
   if (!Array.isArray(list)) {
-    throw new VerdifaxError("verdifax: policyHistory must be a list, as getPolicyHistory returns it");
+    throw new ValidationError("verdifax: policyHistory must be a list, as getPolicyHistory returns it");
   }
   return list.filter((item): item is Obj => isObj(item) && item.format === ACTIVATION_FORM);
 }
@@ -193,7 +193,7 @@ function gapDecision(gap: Obj, context: Obj, changes: Obj[], given: boolean): Ru
 export function ruleInForce(document: unknown, policyHistory?: unknown): RuleInForceDecision[] {
   const doc = parse(document, "document");
   if (!isObj(doc)) {
-    throw new VerdifaxError("verdifax: document must be a record bundle or a receipt answer");
+    throw new ValidationError("verdifax: document must be a record bundle or a receipt answer");
   }
   const given = policyHistory !== undefined && policyHistory !== null;
   const changes = changesOf(policyHistory);
@@ -213,7 +213,7 @@ export function ruleInForce(document: unknown, policyHistory?: unknown): RuleInF
       }
     }
   } else {
-    throw new VerdifaxError(
+    throw new ValidationError(
       "verdifax: document must be a record bundle (with an epa section) or a receipt answer (with a receipt_context)",
     );
   }
