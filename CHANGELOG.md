@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.19.1
+
+- The client trims trailing slashes from the base URL with a loop instead of a regular expression, so a base URL ending in a long run of slashes costs one pass. The result is the same as in 1.19.0.
+- The user agent is `verdifax-sdk-node/1.19.1`.
+
 ## 1.19.0
 
 Retry-After is honored, inputs the SDK refuses before sending are checked by one rule in all four SDKs and throw their own error type, a failed job step is given back, and webhook headers are read the same way everywhere. Answers that are not what the server sends throw the SDK's own error.
