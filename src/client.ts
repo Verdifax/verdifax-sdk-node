@@ -396,7 +396,11 @@ export class VerdifaxClient {
   constructor(config: ClientConfig = {}) {
     // An empty base URL means the default, as in the other SDKs, and every
     // trailing slash goes, so a route never starts with two.
-    this.baseURL = (config.baseURL || DEFAULT_BASE_URL).replace(/\/+$/, "");
+    // A loop, not a regular expression, so a long run of slashes costs one pass.
+    const base = config.baseURL || DEFAULT_BASE_URL;
+    let end = base.length;
+    while (end > 0 && base.charCodeAt(end - 1) === 47) end--;
+    this.baseURL = base.slice(0, end);
     this.apiKey = config.apiKey ?? "";
     // A timeout of 0 means the default, as in the Go SDK, not a call that
     // fails at once.
