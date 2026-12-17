@@ -9,7 +9,7 @@
  * ```
  */
 
-export { MAX_BATCH_ROWS, VerdifaxClient } from "./client.js";
+export { HARDWARE_PLATFORMS, isHardwareSetting, MAX_BATCH_ROWS, VerdifaxClient } from "./client.js";
 export { VerdifaxJob } from "./job.js";
 export { parseSealed } from "./sealed.js";
 export type { Sealed, SealedList } from "./sealed.js";
@@ -101,6 +101,8 @@ export type {
   AccountSetting,
   AccountSettingResult,
   AccountSettingValue,
+  HardwareRequirement,
+  HardwareSettingValue,
   AccountKey,
   AccountKeyList,
   AccountKeyRevocation,

@@ -344,6 +344,8 @@ The owner sets two blocks on Verdifax with `setAccountSetting(setting, value)`. 
 
 The `owner-reads` setting decides whether the owner key reads the account's records. While it is `allowed`, the owner key opens the record, receipts and reports of every run of the account, and the attestation receipts of every key of the account; it is `blocked` until the owner allows it, and the change is signed and sealed as the others are.
 
+The `hardware` setting decides whether the account's runs must carry a verified hardware report, from verifier v0.48.0's server release on: `required` (a run whose report fails halts with no record, leaving only its sealed failure receipt), `not_required` (such a run seals without one, and its record says so) or `required:aws-sev-snp` (required, and only from that platform). An account that has not chosen follows the server: required on a server with a hardware agent, not required on one without, as on the hosted API today. Each run's record discloses the requirement it ran under, and `getAccount()` shows it as `hardware`, with its `value` and `source`. The change is signed as `setting.hardware` and sealed as the others are. `isHardwareSetting` checks a value before sending.
+
 `deleteRun(runId, recordHash)` deletes one of the account's records. `recordHash` is a completed run's `record_hash`, or a stopped run's receipt hash, and the server refuses a hash that is not this run's with an HTTP 409. A public record must be withdrawn first with `unpublishRun`. The record's tombstone, which names the exact record, stays in the signal feed as a `run.deleted` event.
 
 ```typescript

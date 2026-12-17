@@ -947,13 +947,30 @@ export interface Account {
    *  `blocked` until the owner allows it with
    *  {@link VerdifaxClient.setAccountSetting}. */
   owner_reads?: AccountSettingValue;
+  /** The hardware requirement the account's runs run under, and where it
+   *  comes from. Absent from a server before it. */
+  hardware?: HardwareRequirement;
 }
 
 /** One of the owner's settings, as its route names it. */
-export type AccountSetting = "owner-replacement" | "verdifax-deletion" | "verdifax-stop" | "owner-reads";
+export type AccountSetting = "owner-replacement" | "verdifax-deletion" | "verdifax-stop" | "owner-reads" | "hardware";
 
 /** A setting's value. */
 export type AccountSettingValue = "allowed" | "blocked";
+
+/** A value of the `hardware` setting: `required`, `not_required`, or
+ *  `required:` followed by hardware platforms, comma separated. */
+export type HardwareSettingValue = "required" | "not_required" | `required:${string}`;
+
+/** The hardware requirement a run ran under, or an account's runs run
+ *  under. `source` is `account` when the owner chose it, `default` when the
+ *  owner has not (required on a server with a hardware agent, not required
+ *  on one without), or `server` when the server requires hardware for every
+ *  run. */
+export interface HardwareRequirement {
+  value: HardwareSettingValue;
+  source: "account" | "default" | "server";
+}
 
 /** The owner's signature as an account change or run deletion seals it:
  *  the signature sent, with the request key it verifies under. */
@@ -984,7 +1001,8 @@ export type AccountChangeAction =
   | "webhook.subscribed"
   | "webhook.deleted"
   | "setting.verdifax_stop"
-  | "setting.owner_reads";
+  | "setting.owner_reads"
+  | "setting.hardware";
 
 /** A key's current request key approving the change to its next one, as an
  *  account change seals it: its signature over the new public key, or over

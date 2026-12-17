@@ -13,6 +13,7 @@ import {
   APIKeyRequiredError,
   VerdifaxClient,
   VerdifaxError,
+  isHardwareSetting,
   ownerChangePreimage,
 } from "../dist/index.mjs";
 import { publicKeyObject, signedFields } from "./signed-body.mjs";
@@ -213,6 +214,26 @@ test("setAccountSetting signs setting.owner_reads for owner-reads", async () => 
   assert.ok(!ownerVerifies(seen[1].body.owner_signature, "account-7", "setting.verdifax_stop", "allowed"));
 });
 
+test("setAccountSetting signs setting.hardware with each hardware value", async () => {
+  for (const value of ["required", "not_required", "required:aws-sev-snp"]) {
+    const answer = { ok: true, setting: "hardware", value, account_change: null };
+    const { seen } = await withServer(ownerServer({ json: answer }), (c) => c.setAccountSetting("hardware", value), { signingKey: SEED });
+    assert.deepEqual(requests(seen), ["GET /account", "PUT /account/settings/hardware"]);
+    assert.ok(ownerVerifies(seen[1].body.owner_signature, "account-7", "setting.hardware", value));
+  }
+});
+
+test("setAccountSetting refuses a hardware value the server refuses before sending", async () => {
+  const { seen } = await withServer(ownerServer({}), async (c) => {
+    for (const value of ["allowed", "blocked", "", "Required", "required:", "required:gcp", "required:aws-sev-snp,aws-sev-snp", "not_required:aws-sev-snp", undefined]) {
+      assert.equal(isHardwareSetting(value), false);
+      await assert.rejects(c.setAccountSetting("hardware", value), (err) => err instanceof VerdifaxError && /hardware value must be/.test(err.message));
+    }
+    await assert.rejects(c.setAccountSetting("owner-reads", "required"), (err) => err instanceof VerdifaxError);
+  }, { signingKey: SEED });
+  assert.equal(seen.length, 0);
+});
+
 test("setAccountSetting with accountId signs over it and does not read GET /account", async () => {
   const { seen } = await withServer(
     (req, body) => sealedAnswer(req, body),
@@ -226,7 +247,7 @@ test("setAccountSetting with accountId signs over it and does not read GET /acco
 test("setAccountSetting refuses a setting or value outside the server's before sending", async () => {
   const { seen } = await withServer(ownerServer({}), async (c) => {
     for (const setting of ["owner_replacement", "verdifax_deletion", "verdifax_stop", "Owner-Replacement", "", undefined, "constructor", "toString"]) {
-      await assert.rejects(c.setAccountSetting(setting, "blocked"), (err) => err instanceof VerdifaxError && /setting must be owner-replacement, verdifax-deletion, verdifax-stop or owner-reads/.test(err.message));
+      await assert.rejects(c.setAccountSetting(setting, "blocked"), (err) => err instanceof VerdifaxError && /setting must be owner-replacement, verdifax-deletion, verdifax-stop, owner-reads or hardware/.test(err.message));
     }
     for (const value of ["Blocked", "block", "", true, undefined, null]) {
       await assert.rejects(c.setAccountSetting("verdifax-deletion", value), (err) => err instanceof VerdifaxError && /value must be allowed or blocked/.test(err.message));

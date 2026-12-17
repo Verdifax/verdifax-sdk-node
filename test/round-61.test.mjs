@@ -927,6 +927,7 @@ test("the typed models carry the two new actions, request_key_approval, the page
         "webhook.deleted",
         "setting.verdifax_stop",
         "setting.owner_reads",
+        "setting.hardware",
       ],
       file,
     );

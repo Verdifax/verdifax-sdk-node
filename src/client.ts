@@ -108,6 +108,7 @@ import type {
   DeletionReceipt,
   ExecuteBatchResponse,
   ExecuteRequest,
+  HardwareSettingValue,
   ExecuteResponse,
   ExportRunsParams,
   FeedKeyRevocation,
@@ -195,8 +196,28 @@ const ACCOUNT_SETTING_CHANGES: Record<AccountSetting, string> = {
   "verdifax-stop": "setting.verdifax_stop",
   // Whether the owner key reads the account's records.
   "owner-reads": "setting.owner_reads",
+  // Whether the account's runs must carry a verified hardware report.
+  "hardware": "setting.hardware",
 };
 const ACCOUNT_SETTING_VALUES = new Set(["allowed", "blocked"]);
+
+/** The hardware platforms a hardware setting may name: `aws-sev-snp` is
+ *  AMD SEV-SNP on AWS. */
+export const HARDWARE_PLATFORMS: readonly string[] = Object.freeze(["aws-sev-snp"]);
+
+/** Whether `value` is a hardware setting the server takes: `required`,
+ *  `not_required`, or `required:` followed by known platforms, comma
+ *  separated, each once. */
+export function isHardwareSetting(value: unknown): value is HardwareSettingValue {
+  if (value === "required" || value === "not_required") {
+    return true;
+  }
+  if (typeof value !== "string" || !value.startsWith("required:")) {
+    return false;
+  }
+  const platforms = value.slice("required:".length).split(",");
+  return platforms.every((p) => HARDWARE_PLATFORMS.includes(p)) && new Set(platforms).size === platforms.length;
+}
 const RUN_DELETED_CHANGE = "run.deleted";
 const SIGNOFFS_PATH = "/signoffs";
 const ACCOUNT_SIGNOFFS_PATH = "/account/signoffs";
@@ -1090,7 +1111,15 @@ export class VerdifaxClient {
    *  stop; or `owner-reads`, which while `allowed` lets the owner key read
    *  the record, receipts and reports of every run of the account and the
    *  attestation receipts of every key of the account, and is `blocked` until
-   *  the owner allows it. `value` is `allowed` or `blocked`.
+   *  the owner allows it; or `hardware`, which decides whether the account's
+   *  runs must carry a verified hardware report: `required` (a run whose
+   *  hardware report fails halts with no record, leaving only its sealed
+   *  failure receipt), `not_required`
+   *  (such a run seals without one, and its record says so) or
+   *  `required:aws-sev-snp` (required, and only from that platform); each
+   *  run's record discloses the requirement it ran under. `value` is
+   *  `allowed` or `blocked`, or for `hardware` a hardware value
+   *  ({@link isHardwareSetting}).
    *
    *  The owner key's request key signs the change, such as
    *  `setting.owner_replacement` or `setting.owner_reads`, over the account's label and the value,
@@ -1107,16 +1136,22 @@ export class VerdifaxClient {
    *  {@link VerdifaxError}. */
   async setAccountSetting(
     setting: AccountSetting,
-    value: AccountSettingValue,
+    value: AccountSettingValue | HardwareSettingValue,
     options: OwnerChangeOptions = {},
   ): Promise<AccountSettingResult> {
     this.requireAPIKey();
     if (!Object.hasOwn(ACCOUNT_SETTING_CHANGES, setting)) {
       throw new ValidationError(
-        "verdifax: setAccountSetting setting must be owner-replacement, verdifax-deletion, verdifax-stop or owner-reads",
+        "verdifax: setAccountSetting setting must be owner-replacement, verdifax-deletion, verdifax-stop, owner-reads or hardware",
       );
     }
-    if (!ACCOUNT_SETTING_VALUES.has(value)) {
+    if (setting === "hardware") {
+      if (!isHardwareSetting(value)) {
+        throw new ValidationError(
+          `verdifax: setAccountSetting hardware value must be required, not_required or required: followed by ${HARDWARE_PLATFORMS.join(", ")}, comma separated, each once`,
+        );
+      }
+    } else if (!ACCOUNT_SETTING_VALUES.has(value)) {
       throw new ValidationError(
         "verdifax: setAccountSetting value must be allowed or blocked",
       );

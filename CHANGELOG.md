@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.20.0
+
+- **Hardware setting.** `setAccountSetting("hardware", value)` sets whether the account's runs must carry a verified hardware report. `value` is `required` (a run whose hardware report fails halts with no record, leaving only its sealed failure receipt), `not_required` (such a run seals without one, and its record says so) or `required:aws-sev-snp` (required, and only from that platform). The owner key's request key signs `setting.hardware`, like the other settings. A value the server refuses is refused before sending; `isHardwareSetting` is the check, and `HARDWARE_PLATFORMS` lists the platforms.
+- `getAccount()` returns `hardware`, a `HardwareRequirement`: `value` and `source` (`account` when the owner chose it, `default` when the owner has not, `server` when the server requires hardware for every run). `AccountChangeAction` includes `setting.hardware`.
+- Each run's record discloses the requirement it ran under as `execution_record.hardware_requirement`; `verdifax-verify` v0.48.0 and later checks it.
+- The user agent is `verdifax-sdk-node/1.20.0`.
+
 ## 1.19.1
 
 - The client trims trailing slashes from the base URL with a loop instead of a regular expression, so a base URL ending in a long run of slashes costs one pass. The result is the same as in 1.19.0.
