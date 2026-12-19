@@ -198,6 +198,9 @@ const ACCOUNT_SETTING_CHANGES: Record<AccountSetting, string> = {
   "owner-reads": "setting.owner_reads",
   // Whether the account's runs must carry a verified hardware report.
   "hardware": "setting.hardware",
+  // Whether the account skips its restore gaps after a handoff that lost
+  // nothing.
+  "skip-gaps-after-clean-handoff": "setting.skip_gaps_after_clean_handoff",
 };
 const ACCOUNT_SETTING_VALUES = new Set(["allowed", "blocked"]);
 
@@ -1117,9 +1120,13 @@ export class VerdifaxClient {
    *  failure receipt), `not_required`
    *  (such a run seals without one, and its record says so) or
    *  `required:aws-sev-snp` (required, and only from that platform); each
-   *  run's record discloses the requirement it ran under. `value` is
-   *  `allowed` or `blocked`, or for `hardware` a hardware value
-   *  ({@link isHardwareSetting}).
+   *  run's record discloses the requirement it ran under; or
+   *  `skip-gaps-after-clean-handoff`, which while `allowed` lets the account
+   *  skip its restore gaps after a handoff that lost nothing (the machine
+   *  that stopped did so in order, and the restored database holds every
+   *  place it had), and is `blocked` until the owner allows it, so every
+   *  chain gets its gap after every restore. `value` is `allowed` or
+   *  `blocked`, or for `hardware` a hardware value ({@link isHardwareSetting}).
    *
    *  The owner key's request key signs the change, such as
    *  `setting.owner_replacement` or `setting.owner_reads`, over the account's label and the value,
@@ -1142,7 +1149,7 @@ export class VerdifaxClient {
     this.requireAPIKey();
     if (!Object.hasOwn(ACCOUNT_SETTING_CHANGES, setting)) {
       throw new ValidationError(
-        "verdifax: setAccountSetting setting must be owner-replacement, verdifax-deletion, verdifax-stop, owner-reads or hardware",
+        "verdifax: setAccountSetting setting must be owner-replacement, verdifax-deletion, verdifax-stop, owner-reads, hardware or skip-gaps-after-clean-handoff",
       );
     }
     if (setting === "hardware") {

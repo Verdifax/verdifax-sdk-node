@@ -950,10 +950,21 @@ export interface Account {
   /** The hardware requirement the account's runs run under, and where it
    *  comes from. Absent from a server before it. */
   hardware?: HardwareRequirement;
+  /** Whether the account skips its restore gaps after a handoff that lost
+   *  nothing: `blocked` (the default, every chain gets its gap after every
+   *  restore) until the owner allows it with
+   *  {@link VerdifaxClient.setAccountSetting}. Absent from a server before it. */
+  skip_gaps_after_clean_handoff?: AccountSettingValue;
 }
 
 /** One of the owner's settings, as its route names it. */
-export type AccountSetting = "owner-replacement" | "verdifax-deletion" | "verdifax-stop" | "owner-reads" | "hardware";
+export type AccountSetting =
+  | "owner-replacement"
+  | "verdifax-deletion"
+  | "verdifax-stop"
+  | "owner-reads"
+  | "hardware"
+  | "skip-gaps-after-clean-handoff";
 
 /** A setting's value. */
 export type AccountSettingValue = "allowed" | "blocked";
@@ -1002,7 +1013,8 @@ export type AccountChangeAction =
   | "webhook.deleted"
   | "setting.verdifax_stop"
   | "setting.owner_reads"
-  | "setting.hardware";
+  | "setting.hardware"
+  | "setting.skip_gaps_after_clean_handoff";
 
 /** A key's current request key approving the change to its next one, as an
  *  account change seals it: its signature over the new public key, or over

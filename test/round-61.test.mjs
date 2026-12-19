@@ -928,6 +928,7 @@ test("the typed models carry the two new actions, request_key_approval, the page
         "setting.verdifax_stop",
         "setting.owner_reads",
         "setting.hardware",
+        "setting.skip_gaps_after_clean_handoff",
       ],
       file,
     );
