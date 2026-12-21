@@ -135,6 +135,26 @@ function refuseLoneSurrogates(value: unknown, path: string): void {
   }
 }
 
+/** The hash of a program record, as the server computes it: SHA-256 over
+ *  `program.registry.v1.` followed by the program id, version, program
+ *  hash, hardware class and each route in sorted (UTF-8 byte) order, each
+ *  written as its length in UTF-8 bytes, a colon and the field. The owner
+ *  signs this hash to register or revoke the record. */
+export function programRecordHash(
+  programId: string,
+  programVersion: string,
+  programHash: string,
+  hardwareClass: string,
+  routes: readonly string[],
+): string {
+  const sorted = [...routes].sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
+  let text = "program.registry.v1.";
+  for (const field of [programId, programVersion, programHash, hardwareClass, ...sorted]) {
+    text += `${Buffer.byteLength(field, "utf8")}:${field}`;
+  }
+  return sha256Hex(text);
+}
+
 /** SHA-256 of the UTF-8 text as 64 lowercase hex characters. */
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");

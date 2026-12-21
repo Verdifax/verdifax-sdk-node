@@ -955,6 +955,9 @@ export interface Account {
    *  restore) until the owner allows it with
    *  {@link VerdifaxClient.setAccountSetting}. Absent from a server before it. */
   skip_gaps_after_clean_handoff?: AccountSettingValue;
+  /** The program check the account's runs run under, and where it comes
+   *  from. Absent from a server before it. */
+  program_check?: ProgramRequirement;
 }
 
 /** One of the owner's settings, as its route names it. */
@@ -964,7 +967,73 @@ export type AccountSetting =
   | "verdifax-stop"
   | "owner-reads"
   | "hardware"
-  | "skip-gaps-after-clean-handoff";
+  | "skip-gaps-after-clean-handoff"
+  | "program-check";
+
+/** A value of the `program-check` setting. */
+export type ProgramCheckValue = "required" | "not_required";
+
+/** The program check a run ran under, or an account's runs run under.
+ *  `required`: a run must name an active record of its own account's
+ *  program list (or, with `source` `server`, the server's own list).
+ *  `source` is `account` when the owner chose it, `default` when the owner
+ *  has not (production's default is `required`), or `server` when the server
+ *  checks every run against its own list. */
+export interface ProgramRequirement {
+  value: ProgramCheckValue;
+  source: "account" | "default" | "server";
+}
+
+/** A program's hardware class: `SEV_SNP_VM` (a run must carry a verified
+ *  hardware report), `NONE_DEVELOPMENT` (with or without) or
+ *  `TPM2_PHYSICAL` (refused at run time until attestable). */
+export type ProgramHardwareClass = "SEV_SNP_VM" | "NONE_DEVELOPMENT" | "TPM2_PHYSICAL";
+
+/** A program record of the account's own list. */
+export interface ProgramRecord {
+  program_id: string;
+  program_version: string;
+  program_hash: string;
+  hardware_class: ProgramHardwareClass;
+  routes: string[];
+  /** The value runs send as `registry_record_hash`. */
+  record_hash: string;
+  status: "active" | "revoked";
+  created_at: string;
+}
+
+/** What {@link VerdifaxClient.registerAccountProgram} registers. */
+export interface ProgramRecordInput {
+  programId: string;
+  programVersion: string;
+  programHash: string;
+  hardwareClass: ProgramHardwareClass;
+  routes: string[];
+}
+
+/** The answer of POST /account/programs. `account_change` is null when the
+ *  same record was already registered. */
+export interface ProgramRegistrationResult {
+  ok: boolean;
+  record: ProgramRecord;
+  account_change: AccountChange | null;
+}
+
+/** The answer of POST /account/programs/revoke. */
+export interface ProgramRevocationResult {
+  ok: boolean;
+  record_hash: string;
+  revoked: boolean;
+  account_change: AccountChange;
+}
+
+/** The answer of GET /account/programs. */
+export interface ProgramListResult {
+  ok: boolean;
+  count: number;
+  records: ProgramRecord[];
+  program_check: ProgramRequirement;
+}
 
 /** A setting's value. */
 export type AccountSettingValue = "allowed" | "blocked";
@@ -1014,7 +1083,10 @@ export type AccountChangeAction =
   | "setting.verdifax_stop"
   | "setting.owner_reads"
   | "setting.hardware"
-  | "setting.skip_gaps_after_clean_handoff";
+  | "setting.skip_gaps_after_clean_handoff"
+  | "setting.program_check"
+  | "program.registered"
+  | "program.revoked";
 
 /** A key's current request key approving the change to its next one, as an
  *  account change seals it: its signature over the new public key, or over

@@ -929,6 +929,9 @@ test("the typed models carry the two new actions, request_key_approval, the page
         "setting.owner_reads",
         "setting.hardware",
         "setting.skip_gaps_after_clean_handoff",
+        "setting.program_check",
+        "program.registered",
+        "program.revoked",
       ],
       file,
     );

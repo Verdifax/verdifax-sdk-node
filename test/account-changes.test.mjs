@@ -260,7 +260,7 @@ test("setAccountSetting with accountId signs over it and does not read GET /acco
 test("setAccountSetting refuses a setting or value outside the server's before sending", async () => {
   const { seen } = await withServer(ownerServer({}), async (c) => {
     for (const setting of ["owner_replacement", "verdifax_deletion", "verdifax_stop", "Owner-Replacement", "", undefined, "constructor", "toString"]) {
-      await assert.rejects(c.setAccountSetting(setting, "blocked"), (err) => err instanceof VerdifaxError && /setting must be owner-replacement, verdifax-deletion, verdifax-stop, owner-reads, hardware or skip-gaps-after-clean-handoff/.test(err.message));
+      await assert.rejects(c.setAccountSetting(setting, "blocked"), (err) => err instanceof VerdifaxError && /setting must be owner-replacement, verdifax-deletion, verdifax-stop, owner-reads, hardware, skip-gaps-after-clean-handoff or program-check/.test(err.message));
     }
     for (const value of ["Blocked", "block", "", true, undefined, null]) {
       await assert.rejects(c.setAccountSetting("verdifax-deletion", value), (err) => err instanceof VerdifaxError && /value must be allowed or blocked/.test(err.message));

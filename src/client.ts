@@ -21,6 +21,7 @@ import {
   approverKeyProofVerifies,
   loadSigningKey,
   ownerChangeSignature,
+  programRecordHash,
   policyActivationApproval,
   publicKeyOf,
   requestKeyChangeApproval,
@@ -109,6 +110,11 @@ import type {
   ExecuteBatchResponse,
   ExecuteRequest,
   HardwareSettingValue,
+  ProgramCheckValue,
+  ProgramListResult,
+  ProgramRecordInput,
+  ProgramRegistrationResult,
+  ProgramRevocationResult,
   ExecuteResponse,
   ExportRunsParams,
   FeedKeyRevocation,
@@ -201,7 +207,17 @@ const ACCOUNT_SETTING_CHANGES: Record<AccountSetting, string> = {
   // Whether the account skips its restore gaps after a handoff that lost
   // nothing.
   "skip-gaps-after-clean-handoff": "setting.skip_gaps_after_clean_handoff",
+  // Whether the account's runs must name a program its owner registered.
+  "program-check": "setting.program_check",
 };
+const PROGRAM_CHECK_VALUES = new Set(["required", "not_required"]);
+const ACCOUNT_PROGRAMS_PATH = "/account/programs";
+const PROGRAM_REGISTERED_CHANGE = "program.registered";
+const PROGRAM_REVOKED_CHANGE = "program.revoked";
+const PROGRAM_HARDWARE_CLASSES = new Set(["SEV_SNP_VM", "NONE_DEVELOPMENT", "TPM2_PHYSICAL"]);
+const PROGRAM_MAX_VERSION_BYTES = 64;
+const PROGRAM_MAX_ROUTES = 256;
+const PROGRAM_MAX_ROUTE_BYTES = 200;
 const ACCOUNT_SETTING_VALUES = new Set(["allowed", "blocked"]);
 
 /** The hardware platforms a hardware setting may name: `aws-sev-snp` is
@@ -375,6 +391,9 @@ interface RawResponse {
  * | `activateAccountPolicy(documentHash)` | POST /account/policies/{document_hash}/activate | owner key |
  * | `setAccountSetting(setting, value, options)` | PUT /account/settings/{setting} | owner key |
  * | `deleteRun(runId, recordHash, options)` | POST /account/runs/{id}/delete | owner key |
+ * | `registerAccountProgram(record, options)` | POST /account/programs | owner key |
+ * | `revokeAccountProgram(recordHash, options)` | POST /account/programs/revoke | owner key |
+ * | `listAccountPrograms()` | GET /account/programs | owner key |
  * | `registerApprover(name, approver)` | POST /account/approvers | owner key |
  * | `listApprovers()` | GET /account/approvers | owner key |
  * | `revokeApprover(id)` | DELETE /account/approvers/{id} | owner key |
@@ -1125,8 +1144,13 @@ export class VerdifaxClient {
    *  skip its restore gaps after a handoff that lost nothing (the machine
    *  that stopped did so in order, and the restored database holds every
    *  place it had), and is `blocked` until the owner allows it, so every
-   *  chain gets its gap after every restore. `value` is `allowed` or
-   *  `blocked`, or for `hardware` a hardware value ({@link isHardwareSetting}).
+   *  chain gets its gap after every restore; or `program-check`, which
+   *  decides whether a run of the account must name an active record of its
+   *  own program list ({@link registerAccountProgram}): `required` (any
+   *  other run is refused before transport) or `not_required` (a run takes
+   *  its program as stated, and its record says so). `value` is `allowed` or
+   *  `blocked`, or for `hardware` a hardware value ({@link isHardwareSetting}),
+   *  or for `program-check` `required` or `not_required`.
    *
    *  The owner key's request key signs the change, such as
    *  `setting.owner_replacement` or `setting.owner_reads`, over the account's label and the value,
@@ -1143,16 +1167,22 @@ export class VerdifaxClient {
    *  {@link VerdifaxError}. */
   async setAccountSetting(
     setting: AccountSetting,
-    value: AccountSettingValue | HardwareSettingValue,
+    value: AccountSettingValue | HardwareSettingValue | ProgramCheckValue,
     options: OwnerChangeOptions = {},
   ): Promise<AccountSettingResult> {
     this.requireAPIKey();
     if (!Object.hasOwn(ACCOUNT_SETTING_CHANGES, setting)) {
       throw new ValidationError(
-        "verdifax: setAccountSetting setting must be owner-replacement, verdifax-deletion, verdifax-stop, owner-reads, hardware or skip-gaps-after-clean-handoff",
+        "verdifax: setAccountSetting setting must be owner-replacement, verdifax-deletion, verdifax-stop, owner-reads, hardware, skip-gaps-after-clean-handoff or program-check",
       );
     }
-    if (setting === "hardware") {
+    if (setting === "program-check") {
+      if (!PROGRAM_CHECK_VALUES.has(value)) {
+        throw new ValidationError(
+          "verdifax: setAccountSetting program-check value must be required or not_required",
+        );
+      }
+    } else if (setting === "hardware") {
       if (!isHardwareSetting(value)) {
         throw new ValidationError(
           `verdifax: setAccountSetting hardware value must be required, not_required or required: followed by ${HARDWARE_PLATFORMS.join(", ")}, comma separated, each once`,
@@ -1236,6 +1266,121 @@ export class VerdifaxClient {
       );
     }
     return out;
+  }
+
+  /** Registers a program record in the account's own list, with the owner
+   *  key. A run of an account whose program check is required (the
+   *  `program-check` setting; production's default) is refused unless it
+   *  names an active record of its own account's list by its
+   *  `registry_record_hash`. The client computes the record's hash
+   *  ({@link programRecordHash}) and the owner key's request key signs
+   *  `program.registered` over it; the change is sealed in the account's
+   *  signal feed. Registering the same record again changes nothing and
+   *  seals nothing (`account_change` is null); the same program and version
+   *  with other content is refused with an HTTP 409. Bad input is refused
+   *  before anything is sent. The answer's record must carry the hash this
+   *  client computed, and a sealed change the action, hash, `decided_by`
+   *  owner and signature sent, or this throws {@link VerdifaxError}. */
+  async registerAccountProgram(
+    record: ProgramRecordInput,
+    options: OwnerChangeOptions = {},
+  ): Promise<ProgramRegistrationResult> {
+    this.requireAPIKey();
+    const { programId, programVersion, programHash, hardwareClass, routes } = record ?? ({} as ProgramRecordInput);
+    validateHex64(programId, "programId");
+    validateHex64(programHash, "programHash");
+    const versionBytes = typeof programVersion === "string" ? Buffer.byteLength(programVersion, "utf8") : 0;
+    if (versionBytes < 1 || versionBytes > PROGRAM_MAX_VERSION_BYTES) {
+      throw new ValidationError(`verdifax: programVersion must be 1 to ${PROGRAM_MAX_VERSION_BYTES} bytes`);
+    }
+    if (!PROGRAM_HARDWARE_CLASSES.has(hardwareClass)) {
+      throw new ValidationError(
+        "verdifax: hardwareClass must be SEV_SNP_VM, NONE_DEVELOPMENT or TPM2_PHYSICAL",
+      );
+    }
+    if (!Array.isArray(routes) || routes.length < 1 || routes.length > PROGRAM_MAX_ROUTES) {
+      throw new ValidationError(`verdifax: routes must be a list of 1 to ${PROGRAM_MAX_ROUTES} routes`);
+    }
+    for (const route of routes) {
+      const bytes = typeof route === "string" ? Buffer.byteLength(route, "utf8") : 0;
+      if (bytes < 1 || bytes > PROGRAM_MAX_ROUTE_BYTES) {
+        throw new ValidationError(`verdifax: each route must be 1 to ${PROGRAM_MAX_ROUTE_BYTES} bytes`);
+      }
+    }
+    if (new Set(routes).size !== routes.length) {
+      throw new ValidationError("verdifax: routes must name each route once");
+    }
+    const recordHash = programRecordHash(programId, programVersion, programHash, hardwareClass, routes);
+    const signed = await this.ownerSigned("registerAccountProgram", PROGRAM_REGISTERED_CHANGE, recordHash, options);
+    const out = await this.request<ProgramRegistrationResult>("POST", ACCOUNT_PROGRAMS_PATH, {
+      program_id: programId,
+      program_version: programVersion,
+      program_hash: programHash,
+      hardware_class: hardwareClass,
+      routes: [...routes],
+      owner_signature: signed.owner_signature,
+    });
+    if (typeof out?.record !== "object" || out.record === null || out.record.record_hash !== recordHash) {
+      throw new VerdifaxError(
+        "verdifax: the program record the server returned has another record_hash than this client computed",
+      );
+    }
+    const change = out.account_change;
+    if (
+      change !== null &&
+      (typeof change !== "object" ||
+        change.action !== PROGRAM_REGISTERED_CHANGE ||
+        change.value !== recordHash ||
+        change.decided_by !== "owner" ||
+        !ownerSignatureMatchesSent(change.owner_signature, signed))
+    ) {
+      throw new VerdifaxError(
+        "verdifax: the program registration the server returned does not seal the action, record hash, decided_by owner and owner_signature that were sent",
+      );
+    }
+    return out;
+  }
+
+  /** Revokes a program record of the account's list, with the owner key.
+   *  The owner key's request key signs `program.revoked` over the record
+   *  hash; the change is sealed in the account's signal feed, and a later
+   *  run naming the record is refused. The server answers 404 for a record
+   *  the list does not hold and 409 for one already revoked. The sealed
+   *  change must carry the action, hash, `decided_by` owner and signature
+   *  sent, or this throws {@link VerdifaxError}. */
+  async revokeAccountProgram(
+    recordHash: Hex64,
+    options: OwnerChangeOptions = {},
+  ): Promise<ProgramRevocationResult> {
+    this.requireAPIKey();
+    validateHex64(recordHash, "recordHash");
+    const signed = await this.ownerSigned("revokeAccountProgram", PROGRAM_REVOKED_CHANGE, recordHash, options);
+    const out = await this.request<ProgramRevocationResult>("POST", `${ACCOUNT_PROGRAMS_PATH}/revoke`, {
+      record_hash: recordHash,
+      owner_signature: signed.owner_signature,
+    });
+    const change = out?.account_change;
+    if (
+      typeof change !== "object" ||
+      change === null ||
+      change.action !== PROGRAM_REVOKED_CHANGE ||
+      change.value !== recordHash ||
+      change.decided_by !== "owner" ||
+      !ownerSignatureMatchesSent(change.owner_signature, signed)
+    ) {
+      throw new VerdifaxError(
+        "verdifax: the program revocation the server returned does not seal the action, record hash, decided_by owner and owner_signature that were sent",
+      );
+    }
+    return out;
+  }
+
+  /** The account's own program records, newest first, and the program
+   *  check the account's runs run under (`program_check`: its `value` and
+   *  `source`). Needs the owner key. */
+  async listAccountPrograms(): Promise<ProgramListResult> {
+    this.requireAPIKey();
+    return this.request<ProgramListResult>("GET", ACCOUNT_PROGRAMS_PATH);
   }
 
   /** The owner key's request-key signature over one change, naming the
