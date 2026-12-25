@@ -73,6 +73,7 @@ export type {
   ResultTarget,
   ResultTime,
   RuleInForceDecision,
+  RulesAtSeal,
   SealedTarget,
   SignOffTargetPassedRecord,
   SummaryAnswer,

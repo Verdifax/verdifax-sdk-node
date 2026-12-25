@@ -1383,6 +1383,19 @@ export interface RunPublication {
   anchor?: unknown;
 }
 
+/** The account's rules in force when a run was sealed, as a `run.sealed`
+ *  entry carries them in `rules_at_seal`. `hardware` and `program_check`
+ *  are both present whenever the field is, each with its `value` and its
+ *  `source` (`account`, `default` or `server`). `program_record` is present
+ *  only with the value `revoked`: the program record the run named was
+ *  revoked while the run was in flight. The run's own record still states
+ *  the rules it started with. */
+export interface RulesAtSeal {
+  hardware: HardwareRequirement;
+  program_check: ProgramRequirement;
+  program_record?: "revoked";
+}
+
 /** One successful run of an account, verdifax.run-sealed.v1: the entry of a
  *  `run.sealed` feed event, sealed with its place in the account's signal
  *  feed and anchored on the public log, so the feed lists every successful
@@ -1407,6 +1420,11 @@ export interface RunSealedRecord {
    *  present only when the rule's `signoff.within` asks for it to be sealed
    *  in the result (`seal_in_result`) and the result requires a sign-off. */
   signoff_target?: SealedTarget;
+  /** The account's rules in force when the run was sealed, present only
+   *  when the account's hardware requirement or program check changed, or
+   *  the program record the run named was revoked, while the run was in
+   *  flight. The run's own record still states the rules it started with. */
+  rules_at_seal?: RulesAtSeal;
   run_sealed_hash: Hex64;
   /** The public-log anchor; absent while the entry is still being anchored. */
   anchor?: unknown;
