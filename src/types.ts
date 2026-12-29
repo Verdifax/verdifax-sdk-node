@@ -984,9 +984,11 @@ export interface ProgramRequirement {
   source: "account" | "default" | "server";
 }
 
-/** A program's hardware class: `SEV_SNP_VM` (a run must carry a verified
- *  hardware report), `NONE_DEVELOPMENT` (with or without) or
- *  `TPM2_PHYSICAL` (refused at run time until attestable). */
+/** A program's hardware class: `SEV_SNP_VM` (the program runs only on a
+ *  server that can make hardware reports; the account's hardware
+ *  requirement decides whether a run must carry one), `NONE_DEVELOPMENT`
+ *  (with or without hardware) or `TPM2_PHYSICAL` (refused at run time
+ *  until attestable). */
 export type ProgramHardwareClass = "SEV_SNP_VM" | "NONE_DEVELOPMENT" | "TPM2_PHYSICAL";
 
 /** A program record of the account's own list. */
@@ -1046,7 +1048,7 @@ export type HardwareSettingValue = "required" | "not_required" | `required:${str
  *  under. `source` is `account` when the owner chose it, `default` when the
  *  owner has not (required on a server with a hardware agent, not required
  *  on one without), or `server` when the server requires hardware for every
- *  run. */
+ *  run except a determinism check. */
 export interface HardwareRequirement {
   value: HardwareSettingValue;
   source: "account" | "default" | "server";
@@ -1384,7 +1386,9 @@ export interface RunPublication {
 }
 
 /** The account's rules in force when a run was sealed, as a `run.sealed`
- *  entry carries them in `rules_at_seal`. `hardware` and `program_check`
+ *  entry carries them in `rules_at_seal`, and as the receipt of a refused,
+ *  halted or failed run carries them in its `receipt_context` from verifier
+ *  v0.52.0's server release on. `hardware` and `program_check`
  *  are both present whenever the field is, each with its `value` and its
  *  `source` (`account`, `default` or `server`). `program_record` is present
  *  only with the value `revoked`: the program record the run named was
@@ -1423,7 +1427,9 @@ export interface RunSealedRecord {
   /** The account's rules in force when the run was sealed, present only
    *  when the account's hardware requirement or program check changed, or
    *  the program record the run named was revoked, while the run was in
-   *  flight. The run's own record still states the rules it started with. */
+   *  flight. The run's own record still states the rules it started with.
+   *  From verifier v0.52.0's server release on, the receipt of a refused,
+   *  halted or failed run carries the same field in its `receipt_context`. */
   rules_at_seal?: RulesAtSeal;
   run_sealed_hash: Hex64;
   /** The public-log anchor; absent while the entry is still being anchored. */

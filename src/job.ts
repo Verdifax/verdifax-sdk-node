@@ -85,7 +85,10 @@ export class VerdifaxJob {
    *  throws. A step whose run failed (a 422 that carries no stored deny,
    *  halt or attestation-gap receipt, whatever stage it names) is not
    *  recorded: the server gives the step back, so send it again under the
-   *  same step id. */
+   *  same step id. A step the account's program check refused is recorded
+   *  as any refused step is, and may also be sent again under the same step
+   *  id while no other step follows it; the later run then takes its place
+   *  in the map. */
   async step(
     stepId: string,
     options: JobStepOptions,

@@ -115,7 +115,7 @@ export class APIError extends VerdifaxError {
      *  returned once, and the halt receipt seals its hash. */
     public readonly aivpTraceText?: string,
     /** The `error_stage` the server named, when it named one: a deny or
-     *  halt stage (PEPG, CCV, MACC, AIVP_T4, PEPG_ADMISSION), or the stage
+     *  halt stage (PEPG, PROGRAM, CCV, MACC, AIVP_T4, PEPG_ADMISSION), or the stage
      *  whose failure the run's failure receipt records. */
     public readonly errorStage?: string,
     responseBody?: Record<string, unknown>,

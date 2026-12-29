@@ -1139,7 +1139,9 @@ export class VerdifaxClient {
    *  failure receipt), `not_required`
    *  (such a run seals without one, and its record says so) or
    *  `required:aws-sev-snp` (required, and only from that platform); each
-   *  run's record discloses the requirement it ran under; or
+   *  run's record discloses the requirement it ran under, except a
+   *  determinism check's, which takes no hardware report whatever the
+   *  requirement and discloses none; or
    *  `skip-gaps-after-clean-handoff`, which while `allowed` lets the account
    *  skip its restore gaps after a handoff that lost nothing (the machine
    *  that stopped did so in order, and the restored database holds every
@@ -1147,7 +1149,8 @@ export class VerdifaxClient {
    *  chain gets its gap after every restore; or `program-check`, which
    *  decides whether a run of the account must name an active record of its
    *  own program list ({@link registerAccountProgram}): `required` (any
-   *  other run is refused before transport) or `not_required` (a run takes
+   *  other run is refused before transport, leaving only its sealed deny
+   *  receipt) or `not_required` (a run takes
    *  its program as stated, and its record says so). `value` is `allowed` or
    *  `blocked`, or for `hardware` a hardware value ({@link isHardwareSetting}),
    *  or for `program-check` `required` or `not_required`.
