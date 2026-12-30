@@ -620,6 +620,15 @@ test("a deleted record's receipt event keeps its null entry and its tombstone, l
   assert.equal(sealed.data.deleted, undefined);
 });
 
+test("a deleted step that was sent again after a refusal keeps blocked_attempt_hash in its tombstone, as sent", async () => {
+  const sentAgain = { ...JOB_TOMBSTONE, job_links: { ends: "record", blocked_attempt_hash: "0d".repeat(32) } };
+  const text = pageText([event(5, "run.deleted", sentAgain)], 5, 5);
+  const { result } = await withServer(() => ({ text }), (c) => c.getSignals({ after: 4, asOwner: true }));
+  const entry = result.events[0].data.entry;
+  assert.equal(entry.job_links.blocked_attempt_hash, "0d".repeat(32));
+  assert.equal(entry.sealedJson, JSON.stringify(sentAgain));
+});
+
 test("a job step's tombstone keeps its job_links, full or empty, as sent, and an older one has none", async () => {
   const events = [
     event(4, "run.sealed", { run_id: 23, signoff_required: true }),
@@ -951,7 +960,7 @@ test("the typed models carry the two new actions, request_key_approval, the page
     assert.match(dts, /rotateAccountRequestKey\(newSigningKey: Uint8Array \| KeyObject\): Promise<RequestKeyRegistration>;/, file);
     assert.match(body("RunDeletion"), /log_entries\?: string\[\];/, file);
     assert.match(body("RunDeletion"), /job_links\?: DeletedJobLinks;/, file);
-    assert.equal(body("DeletedJobLinks").trim(), "previous_record_hashes?: string[]; external_previous?: string[]; final?: boolean;", file);
+    assert.equal(body("DeletedJobLinks").trim(), "previous_record_hashes?: string[]; external_previous?: string[]; final?: boolean; blocked_attempt_hash?: string;", file);
     assert.match(dts, /interface SignalEventData \{[^]*?entry: Record<string, unknown> \| null; deleted\?: RunDeletion; \}/, file);
     const exported = /export \{([^}]+)\}/.exec(readFileSync(new URL(file, import.meta.url), "utf8"))[1];
     const names = exported.split(",").map((name) => name.trim().replace(/^type /, "").split(" as ").pop());
@@ -968,7 +977,7 @@ test("the README describes the feed head and the sealed request-key changes", ()
     "`followSignals` never hands out the head as an event. The follower it returns keeps the newest head in `head`, undefined until one is kept, and passes each newer one to the `onHead` option.",
     "A head is kept only when its `sequence` is its page's `next_after` and its `head_hash` is the `event_hash` of the last event you finished, and only once you have moved past every event on that page",
     "An event whose entry is a record that was deleted, the receipt event of a refused, halted or failed run, carries `entry: null` and the record's tombstone, a `RunDeletion`, in `data.deleted`. An event that is its own sealed record, such as `run.sealed`, keeps its entry.",
-    "carries the step's own `job_links` (`previous_record_hashes`, `external_previous` and `final`), present even when empty",
+    "carries the step's own `job_links` (`previous_record_hashes`, `external_previous` and `final`, and `blocked_attempt_hash` when the step was sent again after a program refusal), present even when empty",
     "A `run.sealed` or `run.deleted` entry that does not name a whole number above zero (a null entry, 0, a negative or fractional number, or a string) is refused with `VerdifaxError`; earlier releases accepted run 0",
     "`rotateAccountRequestKey(newSigningKey)` replaces the owner key's request key as `rotateRequestKey` does for a key's own",
     "whose `afterEventHash` is that event's `event_hash`",

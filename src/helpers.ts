@@ -142,6 +142,13 @@ export function normalizedJob(job: JobLink): JobLink {
   if (typeof job !== "object" || job === null || Array.isArray(job)) {
     throw new ValidationError("verdifax: job must be an object");
   }
+  // The server states this field of a sealed job block when a refused step
+  // is sent again; a request never carries it.
+  if (Object.hasOwn(job, "blocked_attempt_hash")) {
+    throw new ValidationError(
+      "verdifax: job.blocked_attempt_hash is stated by the server when a refused step is sent again, and cannot be sent",
+    );
+  }
   refuseUnknownFields(job, JOB_FIELDS, "job");
   validateJobName(job.job_id, "job_id");
   validateJobName(job.step_id, "step_id");

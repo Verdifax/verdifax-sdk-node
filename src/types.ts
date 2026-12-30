@@ -140,7 +140,8 @@ export interface PolicyContext {
    *  declaration as made, in the policy inputs and in its own data_use field
    *  of the run's record or receipt, and a rule's data_use condition can
    *  test it. Verdifax does not check it. Checked before sending by
-   *  {@link validateDataUse}. Needs verdifax-verify v0.38.0 to read. */
+   *  {@link validateDataUse}. verdifax-verify reads it since v0.38.0; use
+   *  its latest release. */
   data_use?: DataUse;
 }
 
@@ -282,7 +283,13 @@ export interface PolicyActivation {
 /** Places one run in a job. `job_id` and `step_id` are 1 to 128 letters,
  *  digits, dots, underscores, colons or dashes. The client sorts both
  *  lists, removes repeats and leaves out an empty list and a false
- *  `final`. */
+ *  `final`.
+ *
+ *  These are the fields a request sends. The job block a run seals may hold
+ *  one more, `blocked_attempt_hash`: when a step is sent again after the
+ *  account's program check refused it, the server writes the refusal's
+ *  receipt hash there, so the refusal cannot be left out of the job. Only
+ *  the server states it; the client refuses a job block that carries it. */
 export interface JobLink {
   job_id: string;
   step_id: string;
@@ -1182,6 +1189,10 @@ export interface DeletedJobLinks {
   external_previous?: string[];
   /** True when the step closed the job. */
   final?: boolean;
+  /** The receipt hash of the program refusal the deleted step was sent
+   *  again after, as the server sealed it in the step's job block; absent
+   *  when the step was not sent again after one. */
+  blocked_attempt_hash?: string;
 }
 
 /** Returned by {@link VerdifaxClient.setAccountSetting}. */

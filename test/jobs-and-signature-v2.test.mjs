@@ -347,6 +347,26 @@ test("a malformed job block is refused client-side", async () => {
   assert.equal(seen.length, 0);
 });
 
+test("a job block that carries the server's own blocked_attempt_hash is refused client-side on every path, signed or not", async () => {
+  // The server states it when a refused step is sent again (verifier
+  // v0.53.0's server release); a sealed job block copied into a request
+  // never reaches the server.
+  const job = { job_id: "j", step_id: "s", blocked_attempt_hash: H1 };
+  for (const config of [{}, { signingKey: SEED }]) {
+    const { seen } = await withServer(
+      null,
+      async (c) => {
+        await assert.rejects(c.execute({ ...ROW, job }), /stated by the server/);
+        await assert.rejects(c.attest({ ...ROW, job }), /stated by the server/);
+        await assert.rejects(c.executeBatch([{ ...ROW, job }]), /stated by the server/);
+        await assert.rejects(c.attestClaudeResponse({ ...ROW, prompt: "p", response: "r", job }), /stated by the server/);
+      },
+      config,
+    );
+    assert.equal(seen.length, 0);
+  }
+});
+
 test("a job block with an unknown field is refused client-side on every path, signed or not", async () => {
   for (const config of [{}, { signingKey: SEED }]) {
     const { seen } = await withServer(
