@@ -699,7 +699,7 @@ manifests or records on its own. Besides its HTTP calls, it signs
 requests and owner changes and computes a few hashes and checks
 (signal event hashes, webhook signatures and the section-0 helper hashes). For offline verification with no Verdifax
 dependency, use the open-source [`verdifax-verify`](https://github.com/Verdifax/verdifax-verify)
-CLI, v0.17.2 or later (signed binaries with SLSA provenance on its GitHub
+CLI, at its latest release (signed binaries with SLSA provenance on its GitHub
 Releases), which checks both audit bundles and deny or halt receipts.
 
 ## License
